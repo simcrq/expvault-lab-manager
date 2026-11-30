@@ -6,25 +6,114 @@ async function backupsPage() {
     api("experiments?limit=200"),
   ]);
   const wsList = (data.workspaces || []).filter((w) => w.available);
-  const wsChips = wsList
-    .map((w) => `<span class="backup-ws-chip">${scientificHTML(w.name)}</span>`)
+  const allIds = wsList.map((w) => w.id);
+  const currentWsId = data.current_workspace_id || "default";
+  if (!state.backupSelectedWorkspaces) {
+    state.backupSelectedWorkspaces = new Set(allIds);
+  } else {
+    // Keep only valid available IDs; if empty fallback to all
+    const valid = new Set(allIds);
+    state.backupSelectedWorkspaces = new Set(
+      [...state.backupSelectedWorkspaces].filter((id) => valid.has(id)),
+    );
+    if (!state.backupSelectedWorkspaces.size) {
+      state.backupSelectedWorkspaces = new Set(allIds);
+    }
+  }
+  const isCustom = state.backupScopeMode === "custom";
+  const selectedCount = isCustom ? state.backupSelectedWorkspaces.size : wsList.length;
+  const isFull = !isCustom || selectedCount === wsList.length;
+  const primaryLabel = isFull
+    ? "创建全库备份"
+    : `备份所选空间 (${selectedCount})`;
+
+  const wsCheckboxes = wsList
+    .map((w) => {
+      const checked = !isCustom || state.backupSelectedWorkspaces.has(w.id);
+      return `<label class="backup-ws-check-chip ${checked ? "checked" : ""}"><input type="checkbox" data-backup-ws="${e(w.id)}" ${checked ? "checked" : ""}><span>${scientificHTML(w.name)}${w.id === currentWsId ? "（当前）" : ""}</span></label>`;
+    })
     .join("");
+
   return (
     pageHeading(
       "BACKUPS & INTEGRITY",
       "为实验数据，多留一份保障。",
-      "一键全库增量备份（覆盖全部工作空间），随时从备份快照恢复，并校验原始文件完整性。",
+      "支持全库备份或自选工作空间备份，随时从备份快照恢复，并校验原始文件完整性。",
       button("export-html", "导出 HTML 看板", "export") +
         button("export-xlsx", "导出台账", "download") +
         (state.session.local_controls
           ? button("restore-wizard", "从备份恢复", "refresh", "", true)
           : ""),
     ) +
-    `<div class="alert backup-scope-alert">${icon("shield")}<div><strong>全库备份覆盖全部 ${wsList.length} 个工作空间</strong><div class="backup-ws-list">${wsChips || '<span class="muted">默认工作空间</span>'}</div><p class="field-hint">所有工作空间的实验记录、工艺条件、原始文件与工作空间目录都会一次性增量去重备份，不会删除旧快照。</p></div></div>
-    <div class="backup-grid">${data.targets.map((target) => `<article class="backup-target"><h3>${icon("shield")}${e(target.name)}</h3><p>${e(target.path)}</p><div class="target-footer"><div class="toolbar-group"><span class="badge ${target.enabled && target.available ? "done" : "planned"}">${!target.enabled ? "未启用" : target.available ? "可用" : "未连接"}</span>${target.has_snapshots ? `<span class="muted">${target.snapshot_count || 1} 份快照</span>` : ""}</div><div class="toolbar-group">${state.session.local_controls ? button("backup-browse", "查看快照", "folder", `data-target="${e(target.name)}" ${target.has_snapshots ? "" : "disabled"}`) : ""}${state.session.local_controls ? button("backup-restore-target", "恢复", "refresh", `data-target="${e(target.name)}" ${target.has_snapshots ? "" : "disabled"}`) : ""}<button class="button small primary" data-action="backup" data-target="${e(target.name)}" data-scope="vault" ${!target.enabled || !target.available || nasReadOnly() ? "disabled" : ""}>${icon("plus")}创建全库备份</button></div></div></article>`).join("") || '<section class="panel">' + empty("还没有配置备份目标", "在实验库 config.json 中设置 backup.targets 后，可在此创建全库快照。") + "</section>"}</div>
+    `<section class="panel backup-scope-panel" data-total-ws="${wsList.length}" data-current-ws="${e(currentWsId)}">
+      <header class="panel-header">
+        <div>
+          <h2>备份范围选择</h2>
+          <p class="field-hint">可一键备份整个实验库，或自由勾选需要备份的工作空间；同一目标盘采用内容去重，不会删除旧快照。</p>
+        </div>
+        <span id="backup-scope-badge" class="badge done">${isFull ? `全库 · 全部 ${wsList.length} 个工作空间` : `自选 · 已选 ${selectedCount} / ${wsList.length} 个`}</span>
+      </header>
+      <div class="panel-body">
+        <div class="backup-scope-modes" role="radiogroup" aria-label="备份范围模式">
+          <label class="backup-mode-pill ${!isCustom ? "active" : ""}">
+            <input type="radio" name="backup_scope_mode" value="all" ${!isCustom ? "checked" : ""}>
+            <span>全库备份（全部 ${wsList.length} 个工作空间）</span>
+          </label>
+          <label class="backup-mode-pill ${isCustom ? "active" : ""}">
+            <input type="radio" name="backup_scope_mode" value="custom" ${isCustom ? "checked" : ""}>
+            <span>自选工作空间备份</span>
+          </label>
+          <div class="toolbar-group backup-scope-shortcuts">
+            <button type="button" class="text-button" data-action="backup-scope-all">全选工作空间</button>
+            <button type="button" class="text-button" data-action="backup-scope-current">仅选当前空间</button>
+          </div>
+        </div>
+        <div id="backup-ws-picker" class="backup-ws-list">${wsCheckboxes || '<span class="muted">默认工作空间</span>'}</div>
+      </div>
+    </section>
+    <div class="backup-grid">${data.targets.map((target) => `<article class="backup-target"><h3>${icon("shield")}${e(target.name)}</h3><p>${e(target.path)}</p><div class="target-footer"><div class="toolbar-group"><span class="badge ${target.enabled && target.available ? "done" : "planned"}">${!target.enabled ? "未启用" : target.available ? "可用" : "未连接"}</span>${target.has_snapshots ? `<span class="muted">${target.snapshot_count || 1} 份快照</span>` : ""}</div><div class="toolbar-group">${state.session.local_controls ? button("backup-browse", "查看快照", "folder", `data-target="${e(target.name)}" ${target.has_snapshots ? "" : "disabled"}`) : ""}${state.session.local_controls ? button("backup-restore-target", "恢复", "refresh", `data-target="${e(target.name)}" ${target.has_snapshots ? "" : "disabled"}`) : ""}<button class="button small primary" data-action="backup" data-backup-run data-target="${e(target.name)}" ${!target.enabled || !target.available || nasReadOnly() || selectedCount === 0 ? "disabled" : ""}>${icon("plus")}<span data-backup-btn-label>${e(primaryLabel)}</span></button></div></div></article>`).join("") || '<section class="panel">' + empty("还没有配置备份目标", "在实验库 config.json 中设置 backup.targets 后，可在此创建快照。") + "</section>"}</div>
     <section class="panel"><header class="panel-header"><h2>实验完整性检查</h2>${icon("shield")}</header><div class="panel-body"><p class="prose">逐文件重新计算 SHA256，检查当前工作空间的实验文件改动、丢失和未登记资料。</p><div class="choice-card"><select id="verify-experiment" aria-label="选择待校验实验">${records.items.map((r) => `<option value="${e(r.id)}">${e(r.id + " · " + r.title)}</option>`).join("")}</select><button class="button primary" data-action="verify-selected" ${!records.items.length ? "disabled" : ""}>开始校验</button></div></div></section>
-    <section class="panel backup-history"><header class="panel-header"><h2>最近的备份</h2><span class="muted">最多 100 条记录</span></header>${data.history.length ? `<div class="table-wrap"><table><thead><tr><th>创建时间</th><th>备份目标</th><th>快照编号</th><th>文件 / 数据量</th><th>结果</th>${state.session.local_controls ? "<th>操作</th>" : ""}</tr></thead><tbody>${data.history.map((item) => `<tr><td>${e(date(item.ts, true))}</td><td>${e(item.target)}</td><td class="mono">${e(item.snapshot)}</td><td>${item.files || 0} 个<span class="cell-subtitle">${size(item.bytes_total)}</span></td><td><span class="badge ${item.ok ? "done" : "aborted"}">${item.ok ? "已完成" : "部分失败"}</span></td>${state.session.local_controls ? `<td><button type="button" class="text-button" data-action="restore-from-history" data-target="${e(item.target)}" data-snapshot="${e(item.snapshot)}">从此快照恢复</button></td>` : ""}</tr>`).join("")}</tbody></table></div>` : empty("给实验库创建第一份全库备份", "选择上方可用目标，保存全部工作空间的快照。")}</section>`
+    <section class="panel backup-history"><header class="panel-header"><h2>最近的备份</h2><span class="muted">最多 100 条记录</span></header>${data.history.length ? `<div class="table-wrap"><table><thead><tr><th>创建时间</th><th>备份目标</th><th>快照编号</th><th>文件 / 数据量</th><th>结果</th>${state.session.local_controls ? "<th>操作</th>" : ""}</tr></thead><tbody>${data.history.map((item) => `<tr><td>${e(date(item.ts, true))}</td><td>${e(item.target)}</td><td class="mono">${e(item.snapshot)}</td><td>${item.files || 0} 个<span class="cell-subtitle">${size(item.bytes_total)}</span></td><td><span class="badge ${item.ok ? "done" : "aborted"}">${item.ok ? "已完成" : "部分失败"}</span></td>${state.session.local_controls ? `<td><button type="button" class="text-button" data-action="restore-from-history" data-target="${e(item.target)}" data-snapshot="${e(item.snapshot)}">从此快照恢复</button></td>` : ""}</tr>`).join("")}</tbody></table></div>` : empty("给实验库创建第一份备份", "选择上方可用目标与工作空间范围，保存快照。")}</section>`
   );
+}
+
+function syncBackupScopeUI() {
+  const panel = document.querySelector(".backup-scope-panel");
+  if (!panel) return;
+  const boxes = [...panel.querySelectorAll("[data-backup-ws]")];
+  const total = boxes.length;
+  const isCustom = state.backupScopeMode === "custom";
+  panel.querySelectorAll('input[name="backup_scope_mode"]').forEach((r) => {
+    r.checked = r.value === state.backupScopeMode;
+    r.closest(".backup-mode-pill")?.classList.toggle("active", r.checked);
+  });
+  if (!isCustom) {
+    state.backupSelectedWorkspaces = new Set(boxes.map((b) => b.dataset.backupWs));
+  }
+  boxes.forEach((box) => {
+    const checked = !isCustom || state.backupSelectedWorkspaces.has(box.dataset.backupWs);
+    box.checked = checked;
+    box.closest(".backup-ws-check-chip")?.classList.toggle("checked", checked);
+  });
+  const count = isCustom ? state.backupSelectedWorkspaces.size : total;
+  const isFull = !isCustom || count === total;
+  const badgeEl = $("backup-scope-badge");
+  if (badgeEl) {
+    badgeEl.textContent = isFull
+      ? `全库 · 全部 ${total} 个工作空间`
+      : count > 0
+        ? `自选 · 已选 ${count} / ${total} 个`
+        : "请至少选择 1 个工作空间";
+    badgeEl.className = `badge ${count > 0 ? "done" : "aborted"}`;
+  }
+  const label = isFull ? "创建全库备份" : `备份所选空间 (${count})`;
+  document.querySelectorAll("[data-backup-btn-label]").forEach((el) => {
+    el.textContent = label;
+  });
+  document.querySelectorAll("[data-backup-run]").forEach((btn) => {
+    const baseUnavailable = btn.closest(".backup-target")?.querySelector(".badge.planned");
+    btn.disabled = !!baseUnavailable || nasReadOnly() || count === 0;
+  });
 }
 
 function openBackupDirectory() {
@@ -263,7 +352,7 @@ async function openRestoreWizard(preset = {}) {
         .map((item) => {
           const scopeTag =
             item.scope === "vault"
-              ? `全库${item.workspaces?.length ? `(${item.workspaces.length}空间)` : ""}`
+              ? `${item.selection === "custom" ? "自选" : "全库"}${item.workspaces?.length ? `(${item.workspaces.length}空间)` : ""}`
               : "单工作空间";
           return `<option value="${e(item.id)}" ${item.id === wanted ? "selected" : ""}>${e(date(item.created_at, true))} · ${e(item.id)} · ${scopeTag} · ${item.files} 文件${item.bytes != null ? " · " + size(item.bytes) : ""}</option>`;
         })
@@ -330,7 +419,7 @@ async function openBackupSnapshots(source) {
     `<p class="field-hint backup-path">${e(data.directory)}</p>
     <div class="form-grid">
       <div class="form-field"><label for="backup-snapshot">快照</label><select id="backup-snapshot" data-picker-filter>
-        ${data.items.map((item) => `<option value="${e(item.id)}" ${item.id === data.latest ? "selected" : ""}>${e(date(item.created_at, true))} · ${e(item.id)} · ${item.scope === "vault" ? "全库" : "单空间"} · ${item.files} 个文件</option>`).join("")}
+        ${data.items.map((item) => `<option value="${e(item.id)}" ${item.id === data.latest ? "selected" : ""}>${e(date(item.created_at, true))} · ${e(item.id)} · ${item.scope === "vault" ? (item.selection === "custom" ? `自选(${item.workspaces?.length || 1}空间)` : "全库") : "单空间"} · ${item.files} 个文件</option>`).join("")}
       </select></div>
       <div class="form-field"><label for="backup-filter">按文件路径筛选</label><input id="backup-filter" type="search" placeholder="例如实验编号或文件名" maxlength="4096" data-picker-filter></div>
     </div>

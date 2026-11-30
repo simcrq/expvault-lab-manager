@@ -99,6 +99,9 @@ def incoming(ctx, exp_id):
             for cond in meta.get("process_conditions", []):
                 paths.update(item["path"] for item in cond.get("images", []) if item.get("path"))
                 paths.update(item["path"] for item in cond.get("files", []) if item.get("path"))
+            for mg in meta.get("measurement_groups", []):
+                for run in mg.get("runs", []):
+                    paths.update(item["path"] for item in run.get("files", []) if item.get("path"))
     return paths
 
 

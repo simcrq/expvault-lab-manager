@@ -646,14 +646,18 @@ function showJobResult(job) {
     const stats = result.stats || {};
     const wsCount = (result.workspaces || []).length;
     const scopeMsg =
-      result.scope === "vault"
-        ? `已保存全库快照（覆盖 ${wsCount || 1} 个工作空间），原始数据保持不变。`
-        : "已保存当前工作空间快照，原始数据保持不变。";
+      result.scope === "vault" && result.selection === "custom"
+        ? `已保存自选工作空间快照（${wsCount} 个工作空间：${(result.workspaces || []).map((w) => w.name).join("、")}），原始数据保持不变。`
+        : result.scope === "vault"
+          ? `已保存全库快照（覆盖 ${wsCount || 1} 个工作空间），原始数据保持不变。`
+          : "已保存当前工作空间快照，原始数据保持不变。";
     openDialog(
       "备份已完成",
       `<div class="alert success">${e(scopeMsg)}</div><div class="verify-grid"><div><strong>${stats.files || 0}</strong><small>文件数量</small></div><div><strong>${size(stats.bytes_total || stats.bytes || 0)}</strong><small>数据总量</small></div><div><strong>${stats.new_objects || 0}</strong><small>新增备份对象</small></div></div><p class="field-hint">快照编号：${e(result.snapshot || "")} · 可在「备份与校验」中随时恢复。</p>`,
       null,
     );
+  } else if (job.operation === "experiments.transfer") {
+    showTransferResult(result);
   } else if (job.operation === "backup.restore") {
     showBackupRestore(result);
   } else if (job.operation === "backup.restore_inplace") {

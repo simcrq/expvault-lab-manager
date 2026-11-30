@@ -70,18 +70,32 @@ function upload(row,done,total,destination){
     };
     x.onload=()=>{
       let d;
-      try{d=JSON.parse(x.responseText);}catch{reject(Error('电脑返回了无效响应'));return;}
-      if(x.status!==201){reject(Error(d.error||'上传失败'));return;}
+      try{d=JSON.parse(x.responseText);}catch{const err=Error('电脑返回了无效响应');err.retryable=true;reject(err);return;}
+      if(x.status!==201){const err=Error(d.error||'上传失败');err.retryable=x.status===409||x.status>=500;reject(err);return;}
       row.sent=true;
       row.input.disabled=true;
       row.state.textContent=d.warning||(d.destination==='nas'
         ? '已导入 NAS 的当前实验' : '已传到电脑 · 等待桌面端导入');
       resolve(d.destination);
     };
-    x.onerror=()=>reject(Error('连接中断，请保持屏幕点亮后重试'));
-    x.ontimeout=()=>reject(Error('传输超时，请重试'));
+    x.onerror=()=>{const err=Error('连接中断，请保持屏幕点亮后重试');err.retryable=true;reject(err);};
+    x.ontimeout=()=>{const err=Error('传输超时，请重试');err.retryable=true;reject(err);};
     x.send(row.f);
   });
+}
+async function uploadWithRetry(row,done,total,destination){
+  for(let attempt=0;attempt<2;attempt++){
+    try{
+      return await upload(row,done,total,destination);
+    }catch(e){
+      if(attempt===0&&e&&e.retryable){
+        row.state.textContent='连接波动，正在自动重试…';
+        await new Promise(r=>setTimeout(r,300));
+        continue;
+      }
+      throw e;
+    }
+  }
 }
 $('send').onclick=async()=>{
   if(busy)return;
@@ -93,16 +107,16 @@ $('send').onclick=async()=>{
   controls.forEach(control=>control.disabled=true);
   rows.forEach(r=>r.input.disabled=true);
   const total=pending.reduce((s,r)=>s+r.f.size,0)||1;
-  let done=0,errors=0,staged=0;
+  let done=0,errors=0,staged=0,lastErr='';
   for(const row of pending){
     try{
-      if(await upload(row,done,total,destination)==='inbox')staged++;
-    }catch(e){row.state.textContent='失败：'+e.message;errors++;}
+      if(await uploadWithRetry(row,done,total,destination)==='inbox')staged++;
+    }catch(e){lastErr=e.message;row.state.textContent='失败：'+e.message;errors++;}
     done+=row.f.size;
   }
   $('progress').value=100;
   const messages=[];
-  if(errors)messages.push('部分文件未发送，点击发送可重试。');
+  if(errors)messages.push('部分文件未发送（'+lastErr+'），点击发送可重试。');
   if(staged)messages.push(staged+' 个文件等待在电脑端核对并导入。');
   if(pending.length>errors+staged)messages.push((pending.length-errors-staged)+' 个文件已导入 NAS。');
   $('notice').textContent=messages.join(' ');
@@ -138,7 +152,7 @@ class PhoneReceiver:
         class Handler(BaseHTTPRequestHandler):
             def setup(self):
                 super().setup()
-                self.connection.settimeout(30)
+                self.connection.settimeout(120)
                 with receiver.connections_lock:
                     receiver.connections.add(self.connection)
 
@@ -157,6 +171,7 @@ class PhoneReceiver:
                 self.send_response(code)
                 self.send_header("Content-Type", "text/html; charset=utf-8" if html else "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Referrer-Policy", "no-referrer")
@@ -174,7 +189,7 @@ class PhoneReceiver:
                     return False
                 # 浏览器同源检查；不开放 CORS，远程网页不能借用配对会话。
                 origin = self.headers.get("Origin")
-                if origin and origin != "http://" + self.headers.get("Host", ""):
+                if origin and origin.lower() != ("http://" + self.headers.get("Host", "")).lower():
                     self.respond(403, {"error": "不允许跨站上传"})
                     return False
                 return True
@@ -196,7 +211,9 @@ class PhoneReceiver:
                     return
                 if not self.authorized():
                     return
-                if not receiver.upload_lock.acquire(blocking=False):
+                # Wait cleanly for any previous upload finishing its final response instead of failing immediately with 409.
+                locked = receiver.upload_lock.acquire(timeout=30)
+                if not locked:
                     self.respond(409, {"error": "另一文件正在上传，请稍后重试"})
                     return
                 partial = None
@@ -259,6 +276,9 @@ class PhoneReceiver:
                         write_json(directory / ".upload.json", manifest)
                     if receiver.on_received and not receiver.stopped.is_set():
                         receiver.on_received(item)
+                    # Release upload_lock BEFORE writing HTTP 201 so the phone's immediate next file never races on the lock.
+                    receiver.upload_lock.release()
+                    locked = False
                     self.respond(201, result)
                 except (ValueError, UnicodeError):
                     self.respond(400, {"error": "文件名或标签格式无效"})
@@ -270,7 +290,8 @@ class PhoneReceiver:
                 finally:
                     if partial is not None:
                         shutil.rmtree(partial.parent, ignore_errors=True)
-                    receiver.upload_lock.release()
+                    if locked:
+                        receiver.upload_lock.release()
 
         self.server = ThreadingHTTPServer((host, port), Handler)
         self.server.daemon_threads = True

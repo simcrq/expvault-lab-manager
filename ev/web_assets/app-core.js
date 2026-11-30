@@ -184,6 +184,8 @@ const operationNames = {
   "experiments.create": "新建实验",
   "experiments.update": "保存实验",
   "experiments.archive": "归档 / 恢复",
+  "experiments.bulk_archive": "批量归档 / 取消归档",
+  "experiments.transfer": "转移实验到工作空间",
   "experiments.delete": "删除实验",
   "experiments.duplicate": "复制实验",
   "experiments.batch": "按模板批量生成",
@@ -214,6 +216,7 @@ const operationNames = {
   "conditions.reorder": "调整工艺条件顺序",
   "conditions.delete": "删除工艺条件",
   "conditions.export": "导出工艺条件表格",
+  "measurements.save_run": "保存测量记录",
 };
 const eventNames = {
   from_template: "由模板创建",
@@ -228,6 +231,8 @@ const eventNames = {
   backup: "创建备份",
   archive: "归档实验",
   unarchive: "恢复实验",
+  transfer_in: "转入工作空间",
+  transfer_out: "转出工作空间",
   delete: "删除实验",
   restore: "从备份恢复",
   nas_sync: "同步 NAS",
@@ -242,6 +247,7 @@ const eventNames = {
   condition_delete: "删除工艺条件",
   direct_write: "直写文件检测",
   file_tags: "修改文件标签",
+  measurement_save: "记录测量",
 };
 const conditionStatusInfo = {
   best: { label: "最优", short: "★ 最优", cls: "best" },
@@ -299,6 +305,8 @@ const state = {
   condActiveImage: new Map(),
   condPasteTarget: "",
   historyActorFilter: "",
+  backupScopeMode: "all",
+  backupSelectedWorkspaces: null,
 };
 let token =
   location.hash.slice(1) || sessionStorage.getItem("expvault.web.token") || "";
@@ -469,6 +477,33 @@ function closeMenu() {
   if ($("navigation-drawer").open) $("navigation-drawer").close();
   restoreSidebar();
 }
+function applySidebarCollapsed(collapsed) {
+  const app = $("app");
+  const btn = $("sidebar-toggle");
+  if (!app || !btn) return;
+  app.classList.toggle("sidebar-collapsed", collapsed);
+  btn.setAttribute("aria-expanded", String(!collapsed));
+  btn.setAttribute("aria-label", collapsed ? "展开左侧栏" : "收起左侧栏");
+  btn.title = collapsed ? "展开左侧栏（Ctrl+B）" : "收起左侧栏（Ctrl+B）";
+  btn.innerHTML = icon(collapsed ? "chevronRight" : "chevronLeft");
+}
+applySidebarCollapsed(readLocalPref("expvault.web.sidebar-collapsed", "0") === "1");
+$("sidebar-toggle")?.addEventListener("click", () => {
+  const next = !$("app").classList.contains("sidebar-collapsed");
+  applySidebarCollapsed(next);
+  saveLocalPref("expvault.web.sidebar-collapsed", next ? "1" : "0");
+});
+document.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "b") {
+    const tag = event.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return;
+    if (mobileNavigation.matches || $("editor").open) return;
+    event.preventDefault();
+    const next = !$("app").classList.contains("sidebar-collapsed");
+    applySidebarCollapsed(next);
+    saveLocalPref("expvault.web.sidebar-collapsed", next ? "1" : "0");
+  }
+});
 $("menu-button").addEventListener("click", () => {
   if (!mobileNavigation.matches || $("navigation-drawer").open) return;
   $("navigation-content").append($("sidebar"));
@@ -572,9 +607,11 @@ const nasWriteActions = new Set([
   "edit-status",
   "add-instrument",
   "edit-instrument",
+  "delete-instrument",
   "add-measurement",
   "edit-measurement",
   "copy-measurement",
+  "delete-measurement",
   "duplicate-experiment",
   "batch-experiments",
   "import",
@@ -587,6 +624,11 @@ const nasWriteActions = new Set([
   "delete-files",
   "delete-experiment",
   "archive",
+  "toggle-archive-row",
+  "bulk-archive",
+  "bulk-unarchive",
+  "transfer-experiment",
+  "bulk-transfer",
   "scan",
   "backup",
   "backup-restore-inplace",
@@ -610,6 +652,7 @@ const nasWriteActions = new Set([
   "condition-set-cover",
   "condition-save-caption",
   "quick-edit-findings",
+  "inline-edit-field",
   "quick-files-upload",
 ]);
 function nasReadOnly() {

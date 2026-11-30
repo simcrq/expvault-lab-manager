@@ -147,6 +147,8 @@ document.addEventListener("click", async (event) => {
     else if (action === "add-instrument") await openInstrumentEditor();
     else if (action === "edit-instrument")
       await openInstrumentEditor(control.dataset.group);
+    else if (action === "delete-instrument")
+      await deleteInstrument(control.dataset.group);
     else if (action === "add-measurement")
       await openMeasurementEditor(control.dataset.group);
     else if (action === "edit-measurement" || action === "copy-measurement")
@@ -155,6 +157,8 @@ document.addEventListener("click", async (event) => {
         control.dataset.run,
         action === "copy-measurement",
       );
+    else if (action === "delete-measurement")
+      await deleteMeasurement(control.dataset.group, control.dataset.run);
     else if (action === "new-experiment") await openExperimentEditor();
     else if (action === "edit-experiment") await openExperimentEditor(true);
     else if (action === "manage-experiment-groups") await openGroupManager();
@@ -318,6 +322,12 @@ document.addEventListener("click", async (event) => {
       refreshConditionsView();
     } else if (action === "quick-edit-findings") {
       await openQuickFindingsEditor();
+    } else if (action === "inline-edit-field") {
+      startInlineFieldEdit(
+        control,
+        control.dataset.fieldKey,
+        control.dataset.fieldLabel || "内容",
+      );
     } else if (action === "file-view-mode") {
       state.fileViewMode = control.dataset.mode;
       saveLocalPref("expvault.web.file-view", state.fileViewMode);
@@ -406,6 +416,16 @@ document.addEventListener("click", async (event) => {
       renderUploadList();
     } else if (action === "delete-experiment") {
       await openDeleteExperiment(control.dataset.id || state.expId);
+    } else if (action === "toggle-archive-row") {
+      await toggleRowArchive(control.dataset.id);
+    } else if (action === "bulk-archive") {
+      await openBulkArchive(true);
+    } else if (action === "bulk-unarchive") {
+      await openBulkArchive(false);
+    } else if (action === "transfer-experiment") {
+      await openTransferExperiments([control.dataset.id || state.expId]);
+    } else if (action === "bulk-transfer") {
+      await openTransferExperiments([...state.experimentSelection]);
     } else if (action === "archive") {
       const meta = await api("experiment?" + query({ exp_id: state.expId }));
       if (
@@ -467,20 +487,41 @@ document.addEventListener("click", async (event) => {
         control.disabled = false;
         if (control.isConnected) $("backup-open-status").textContent = "";
       }
+    } else if (action === "backup-scope-all") {
+      state.backupScopeMode = "all";
+      const panel = document.querySelector(".backup-scope-panel");
+      if (panel) {
+        state.backupSelectedWorkspaces = new Set(
+          [...panel.querySelectorAll("[data-backup-ws]")].map((b) => b.dataset.backupWs),
+        );
+      }
+      syncBackupScopeUI();
+    } else if (action === "backup-scope-current") {
+      const panel = document.querySelector(".backup-scope-panel");
+      const currentWs = panel?.dataset.currentWs || "default";
+      state.backupScopeMode = "custom";
+      state.backupSelectedWorkspaces = new Set([currentWs]);
+      syncBackupScopeUI();
     } else if (action === "backup") {
+      const panel = document.querySelector(".backup-scope-panel");
+      const allBoxes = panel ? [...panel.querySelectorAll("[data-backup-ws]")] : [];
+      const payload = { target: control.dataset.target, scope: "vault" };
+      if (state.backupScopeMode === "custom") {
+        const picked = [...(state.backupSelectedWorkspaces || [])];
+        if (!picked.length) throw new Error("请至少勾选一个要备份的工作空间");
+        if (allBoxes.length && picked.length < allBoxes.length) {
+          payload.workspace_ids = picked;
+        }
+      }
       $("task-panel").hidden = false;
-      const scope = control.dataset.scope || "vault";
-      const result = await runAction("backup.create", {
-        target: control.dataset.target,
-        scope,
-      });
+      const result = await runAction("backup.create", payload);
       $("task-panel").hidden = true;
       const wsCnt = (result.workspaces || []).length;
-      toast(
-        scope === "vault"
-          ? `全库备份已完成（覆盖 ${wsCnt || 1} 个工作空间，${result.stats?.files || 0} 个文件）`
-          : "备份已完成",
-      );
+      const scopeHint =
+        result.selection === "custom"
+          ? `已备份所选 ${wsCnt} 个工作空间`
+          : `全库备份已完成（覆盖 ${wsCnt || 1} 个工作空间）`;
+      toast(`${scopeHint} · ${result.stats?.files || 0} 个文件`);
       await renderPage();
     } else if (action === "export-html" || action === "export-xlsx") {
       await runAction("reports.export", {
@@ -503,6 +544,30 @@ document.addEventListener("click", async (event) => {
       $("dialog-error").textContent = errorText(error);
       $("dialog-error").hidden = false;
     } else toast(errorText(error), true);
+  }
+});
+
+document.addEventListener("change", (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLInputElement)) return;
+  if (target.name === "backup_scope_mode") {
+    state.backupScopeMode = target.value === "custom" ? "custom" : "all";
+    syncBackupScopeUI();
+  } else if (target.dataset.backupWs) {
+    const panel = document.querySelector(".backup-scope-panel");
+    const allIds = panel
+      ? [...panel.querySelectorAll("[data-backup-ws]")].map((b) => b.dataset.backupWs)
+      : [];
+    if (!state.backupSelectedWorkspaces) {
+      state.backupSelectedWorkspaces = new Set(allIds);
+    }
+    if (target.checked) state.backupSelectedWorkspaces.add(target.dataset.backupWs);
+    else state.backupSelectedWorkspaces.delete(target.dataset.backupWs);
+    state.backupScopeMode =
+      allIds.length && state.backupSelectedWorkspaces.size === allIds.length
+        ? "all"
+        : "custom";
+    syncBackupScopeUI();
   }
 });
 

@@ -1161,6 +1161,143 @@ def delete_experiment(ctx: Ctx, rec: dict) -> dict:
     }
 
 
+def _target_exp_ids(ctx: Ctx) -> set[str]:
+    ids = {r["id"] for r in ctx.db.all_experiments()}
+    for mp in find_meta_files(ctx):
+        m = load_meta(mp.parent) or {}
+        if isinstance(m.get("id"), str) and m["id"]:
+            ids.add(m["id"])
+    return ids
+
+
+def _allocate_target_id(tgt_ctx: Ctx, old_id: str, date_str: str, *, reserved_ids: set[str] | None = None) -> tuple[str, bool]:
+    existing_ids = _target_exp_ids(tgt_ctx)
+    if old_id not in existing_ids:
+        return old_id, False
+    blocked = existing_ids | (reserved_ids or set())
+    prefix = tgt_ctx.cfg.get("naming", {}).get("id_prefix", "E")
+    compact = (date_str or datetime.now().strftime("%Y-%m-%d")).replace("-", "")
+    seq = existing_seq(tgt_ctx, date_str or datetime.now().strftime("%Y-%m-%d"), prefix)
+    while True:
+        cand = f"{prefix}{compact}-{seq:03d}"
+        if cand not in blocked:
+            return cand, True
+        seq += 1
+
+
+def transfer_experiment(
+    src_ctx: Ctx,
+    tgt_ctx: Ctx,
+    rec: dict,
+    *,
+    src_ws_name: str = "",
+    tgt_ws_name: str = "",
+    reserved_ids: set[str] | None = None,
+) -> dict:
+    """将单个实验安全转移到另一个工作空间（先完整复制并建立目标索引，确认后再删除源目录）。"""
+    import uuid
+    from . import groups as grouping
+    from .nas import is_nas, publish_checksums, require_writer
+
+    require_writer(src_ctx)
+    require_writer(tgt_ctx)
+
+    src_folder = exp_dir(src_ctx, rec)
+    resolved_src = src_folder.resolve()
+    resolved_src_data = src_ctx.data_dir.resolve()
+    if src_folder.is_symlink() or resolved_src == resolved_src_data or resolved_src_data not in resolved_src.parents:
+        raise ValueError("源实验目录路径无效或越界，无法转移")
+    if src_ctx.root.resolve() == tgt_ctx.root.resolve():
+        raise ValueError("目标工作空间不能与当前工作空间相同")
+
+    meta = load_meta(src_folder)
+    if not meta or meta.get("id") != rec["id"]:
+        raise ValueError("源实验元数据缺失或编号不匹配")
+
+    old_id = rec["id"]
+    date_str = meta.get("date") or datetime.now().strftime("%Y-%m-%d")
+    new_id, renamed = _allocate_target_id(tgt_ctx, old_id, date_str, reserved_ids=reserved_ids)
+
+    slug = slugify(meta.get("title") or new_id)
+    year = date_str[:4] if len(date_str) >= 4 and date_str[:4].isdigit() else datetime.now().strftime("%Y")
+    base_name = folder_name(tgt_ctx, new_id, slug)
+    tgt_parent = tgt_ctx.data_dir / year
+    tgt_parent.mkdir(parents=True, exist_ok=True)
+    tgt_folder = tgt_parent / base_name
+    suffix = 2
+    while tgt_folder.exists():
+        tgt_folder = tgt_parent / f"{base_name}-{suffix}"
+        suffix += 1
+
+    staging = tgt_parent / f".transfer-{uuid.uuid4().hex[:10]}"
+    try:
+        shutil.copytree(src_folder, staging, symlinks=False)
+        new_meta = load_meta(staging) or dict(meta)
+        new_meta["id"] = new_id
+        new_meta["folder"] = rel_posix(tgt_folder, tgt_ctx.root)
+        # Update any self-references if the experiment was renumbered on target
+        if renamed:
+            for record in [*(new_meta.get("steps") or []), *(new_meta.get("journal_entries") or [])]:
+                for ref in record.get("references") or []:
+                    if ref.get("exp_id") == old_id:
+                        ref["exp_id"] = new_id
+        stamp = now_iso()
+        new_meta["updated_at"] = stamp
+        src_label = src_ws_name or src_ctx.cfg.get("project") or "原工作空间"
+        tgt_label = tgt_ws_name or tgt_ctx.cfg.get("project") or "目标工作空间"
+        detail = f"从工作空间「{src_label}」转入" + (f"（原编号 {old_id} 自动重编为 {new_id}）" if renamed else "")
+        record_history(src_ctx, new_meta, "transfer_in", detail, ts=stamp)
+        save_meta(staging, new_meta)
+        os.replace(staging, tgt_folder)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    # Index target experiment first before removing source!
+    tgt_ctx.db.upsert_experiment({**new_meta, "folder": new_meta["folder"]})
+    scan_files(tgt_ctx, tgt_folder, new_meta)
+    write_readme(tgt_ctx, new_meta, tgt_ctx.db.files_of(new_id, include_missing=False), folder=tgt_folder)
+    if is_nas(tgt_ctx):
+        publish_checksums(tgt_ctx)
+    else:
+        grouping.hydrate_index(tgt_ctx)
+    tgt_ctx._actor = getattr(src_ctx, "_actor", None)
+    log_event(tgt_ctx, "transfer_in", new_id, f"从「{src_label}」转入 {new_id} · {new_meta.get('title', '')}")
+
+    # Now safely remove source folder and source DB record
+    files = src_ctx.db.files_of(old_id, include_missing=False)
+    file_count = len([f for f in files if f.get("role") != "meta"])
+    total_bytes = sum(int(f.get("size", 0)) for f in files)
+    if src_folder.exists():
+        shutil.rmtree(src_folder)
+        parent = src_folder.parent
+        while parent != src_ctx.data_dir and resolved_src_data in parent.resolve().parents:
+            try:
+                if any(parent.iterdir()):
+                    break
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    if is_nas(src_ctx):
+        summary = src_ctx.root / ".expvault" / "nas-checksums" / f"{old_id}.json"
+        try:
+            summary.unlink(missing_ok=True)
+        except OSError:
+            pass
+    src_ctx.db.delete_experiment(old_id)
+    log_event(src_ctx, "transfer_out", old_id, f"转移到工作空间「{tgt_label}」-> {new_id}")
+    return {
+        "old_id": old_id,
+        "new_id": new_id,
+        "renamed": renamed,
+        "title": new_meta.get("title") or new_id,
+        "files": file_count,
+        "bytes": total_bytes,
+        "target_folder": new_meta["folder"],
+    }
+
+
 def rebuild_index(ctx: Ctx) -> dict:
     """从磁盘上的 meta.json 完全重建索引；数据库丢了也不怕。"""
     metas = find_meta_files(ctx)

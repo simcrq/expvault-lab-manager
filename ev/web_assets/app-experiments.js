@@ -99,9 +99,30 @@ function measurementPanel(meta) {
           .map((group) => {
             const runs = group.runs || [];
             const keys = [
-              ...new Set(runs.flatMap((run) => Object.keys(run.params))),
+              ...new Set(runs.flatMap((run) => Object.keys(run.params || {}))),
             ];
-            return `<article class="measurement-group" data-instrument-id="${e(group.id)}"><header class="measurement-heading"><div><h3>${scientificHTML(group.name)}</h3><p>仪器型号：<strong>${scientificHTML(group.model || "未记录")}</strong> · ${runs.length} 组测量</p></div><div class="toolbar-group">${button("edit-instrument", "编辑仪器", "edit", `data-group="${e(group.id)}"`)}${button("add-measurement", "记录测量", "plus", `data-group="${e(group.id)}"`, true)}</div></header>${runs.length ? `<div class="comparison-scroll"><table class="measurement-table"><caption class="sr-only">${e(group.name)}的对照测量</caption><thead><tr><th scope="col">参数</th>${runs.map((run) => `<th scope="col" data-run-id="${e(run.id)}"><strong>${scientificHTML(run.name)}</strong><small>${e(date(run.measured_at, true))} · ${e(run.operator || "未署名")}</small><div class="toolbar-group"><button type="button" class="text-button" data-action="edit-measurement" data-group="${e(group.id)}" data-run="${e(run.id)}" aria-label="编辑测量 ${e(run.name)}">编辑</button><button type="button" class="text-button" data-action="copy-measurement" data-group="${e(group.id)}" data-run="${e(run.id)}" aria-label="复制测量 ${e(run.name)}">复制为新测量</button></div></th>`).join("")}</tr></thead><tbody>${keys.map((key) => `<tr><th scope="row">${scientificHTML(key)}</th>${runs.map((run) => `<td>${Object.hasOwn(run.params, key) ? scientificHTML(parameterValue(run.params[key])) : '<span class="muted">—</span>'}</td>`).join("")}</tr>`).join("")}</tbody></table></div><p class="field-hint comparison-hint">每列为一次测量；缺少的参数显示为 —。测量较多时可横向滚动。</p>` : '<p class="prose muted measurement-empty">已记录仪器型号，点击「记录测量」添加第一组参数。</p>'}</article>`;
+            const hasFiles = runs.some((run) => (run.files || []).length > 0);
+            const paramRows = keys
+              .map(
+                (key) =>
+                  `<tr><th scope="row">${scientificHTML(key)}</th>${runs.map((run) => `<td>${Object.hasOwn(run.params || {}, key) ? scientificHTML(parameterValue(run.params[key])) : '<span class="muted">—</span>'}</td>`).join("")}</tr>`,
+              )
+              .join("");
+            const fileRow = hasFiles
+              ? `<tr class="measurement-files-row"><th scope="row">结果文件</th>${runs
+                  .map((run) => {
+                    const flist = run.files || [];
+                    if (!flist.length) return '<td><span class="muted">—</span></td>';
+                    return `<td><div class="measurement-files-cell">${flist
+                      .map((f) => {
+                        const isImg = kind(f.path) === "图片";
+                        return `<span class="measurement-file-chip"><button type="button" class="text-button measurement-file-btn" data-action="preview-file" data-path="${e(f.path)}" title="${e(f.path)}">${isImg ? icon("image") : icon("file")}<span>${e(f.name || f.path.split("/").pop())}</span></button><a class="measurement-file-dl" href="${e(fileURL(f.path, true))}" download title="下载 ${e(f.name || f.path)}">${icon("download")}</a></span>`;
+                      })
+                      .join("")}</div></td>`;
+                  })
+                  .join("")}</tr>`
+              : "";
+            return `<article class="measurement-group" data-instrument-id="${e(group.id)}"><header class="measurement-heading"><div><h3>${scientificHTML(group.name)}</h3><p>仪器型号：<strong>${scientificHTML(group.model || "未记录")}</strong> · ${runs.length} 组测量</p></div><div class="toolbar-group">${button("edit-instrument", "编辑仪器", "edit", `data-group="${e(group.id)}"`)}${button("add-measurement", "记录测量", "plus", `data-group="${e(group.id)}"`, true)}<button type="button" class="button small danger" data-action="delete-instrument" data-group="${e(group.id)}" ${nasReadOnly() ? 'disabled title="NAS 只读查看，请在编辑主机修改"' : ""}>${icon("trash")}删除仪器</button></div></header>${runs.length ? `<div class="comparison-scroll"><table class="measurement-table"><caption class="sr-only">${e(group.name)}的对照测量</caption><thead><tr><th scope="col">参数 / 结果</th>${runs.map((run) => `<th scope="col" data-run-id="${e(run.id)}"><strong>${scientificHTML(run.name)}</strong><small>${e(date(run.measured_at, true))} · ${e(run.operator || "未署名")}</small><div class="toolbar-group"><button type="button" class="text-button" data-action="edit-measurement" data-group="${e(group.id)}" data-run="${e(run.id)}" aria-label="编辑测量 ${e(run.name)}">编辑</button><button type="button" class="text-button" data-action="copy-measurement" data-group="${e(group.id)}" data-run="${e(run.id)}" aria-label="复制测量 ${e(run.name)}">复制为新测量</button><button type="button" class="text-button danger-text" data-action="delete-measurement" data-group="${e(group.id)}" data-run="${e(run.id)}" aria-label="删除测量 ${e(run.name)}">删除</button></div></th>`).join("")}</tr></thead><tbody>${paramRows}${fileRow}</tbody></table></div><p class="field-hint comparison-hint">每列为一次测量，支持参数与结果文件对照；缺少项显示为 —。</p>` : '<p class="prose muted measurement-empty">已记录仪器型号，点击「记录测量」添加第一组参数或结果文件。</p>'}</article>`;
           })
           .join("")
       : '<p class="prose muted measurement-empty">还没有仪器记录。添加仪器后，可记录初测、复测和不同条件下的参数。</p>'
@@ -116,11 +137,11 @@ function experimentGroupChips(names) {
     .join("");
 }
 function experimentRows(records, selectable = false) {
-  const canDelete = selectable && !nasReadOnly();
+  const canManage = selectable && !nasReadOnly();
   return records
     .map(
       (r) =>
-        `<tr>${selectable ? `<td class="col-select"><input type="checkbox" data-experiment-check data-id="${e(r.id)}" aria-label="选择实验 ${e(r.title)}" ${state.experimentSelection.has(r.id) ? "checked" : ""}></td>` : ""}<td class="col-experiment"><button class="text-button experiment-title" data-action="open-experiment" data-id="${e(r.id)}">${scientificHTML(r.title)}</button><span class="cell-subtitle">样品 ${scientificHTML(r.device || "未填写")} · ${e(date(r.date))}</span>${r.groups?.length ? `<div class="experiment-group-line">${experimentGroupChips(r.groups)}</div>` : ""}</td><td class="col-status">${badge(r.status)}${statusButton(r)}</td><td class="col-parameters">${compactParameters(r)}</td><td class="col-updated">${e(date(r.updated_at, true))}</td><td class="col-files">${r.file_count || 0} 个<span class="cell-subtitle">${size(r.total_bytes)}</span></td><td class="col-open"><div class="table-actions"><button class="icon-button" data-action="open-experiment" data-id="${e(r.id)}" aria-label="打开 ${e(r.title)}">${icon("arrow")}</button>${canDelete ? `<button class="icon-button danger" data-action="delete-experiment" data-id="${e(r.id)}" aria-label="删除 ${e(r.title)}" title="永久删除此实验">${icon("trash")}</button>` : ""}</div></td></tr>`,
+        `<tr>${selectable ? `<td class="col-select"><input type="checkbox" data-experiment-check data-id="${e(r.id)}" aria-label="选择实验 ${e(r.title)}" ${state.experimentSelection.has(r.id) ? "checked" : ""}></td>` : ""}<td class="col-experiment"><button class="text-button experiment-title" data-action="open-experiment" data-id="${e(r.id)}">${scientificHTML(r.title)}</button><span class="cell-subtitle">样品 ${scientificHTML(r.device || "未填写")} · ${e(date(r.date))}</span>${r.groups?.length ? `<div class="experiment-group-line">${experimentGroupChips(r.groups)}</div>` : ""}</td><td class="col-status">${badge(r.status)}${statusButton(r)}</td><td class="col-parameters">${compactParameters(r)}</td><td class="col-updated">${e(date(r.updated_at, true))}</td><td class="col-files">${r.file_count || 0} 个<span class="cell-subtitle">${size(r.total_bytes)}</span></td><td class="col-open"><div class="table-actions"><button class="icon-button" data-action="open-experiment" data-id="${e(r.id)}" aria-label="打开 ${e(r.title)}" title="打开实验">${icon("arrow")}</button>${canManage ? `<button class="icon-button" data-action="toggle-archive-row" data-id="${e(r.id)}" data-archived="${r.archived ? "1" : "0"}" aria-label="${r.archived ? "取消归档" : "归档"} ${e(r.title)}" title="${r.archived ? "取消归档（恢复为已完成）" : "归档此实验"}">${icon("archive")}</button><button class="icon-button" data-action="transfer-experiment" data-id="${e(r.id)}" aria-label="转移 ${e(r.title)} 到其他工作空间" title="转移到其他工作空间">${icon("folder")}</button><button class="icon-button danger" data-action="delete-experiment" data-id="${e(r.id)}" aria-label="删除 ${e(r.title)}" title="永久删除此实验">${icon("trash")}</button>` : ""}</div></td></tr>`,
     )
     .join("");
 }
@@ -307,7 +328,7 @@ async function experimentsPage() {
       )
       .join(
         "",
-      )}</select><select id="experiment-group-filter" aria-label="实验分组筛选"><option value="">全部分组</option><option value="ungrouped" ${state.groupFilter === "ungrouped" ? "selected" : ""}>未分组</option>${groups.items.map((item) => `<option value="group:${e(item.name)}" ${state.groupFilter === "group:" + item.name ? "selected" : ""}>${e(item.name)}（${item.count}）</option>`).join("")}${groupQuery.group && !groups.items.some((item) => item.name === groupQuery.group) ? `<option value="${e(state.groupFilter)}" selected>${e(groupQuery.group)}（暂无实验）</option>` : ""}</select></div><label class="checkbox-label"><input id="include-archived" type="checkbox" ${state.archived ? "checked" : ""}>包含已归档</label></div><section class="panel"><div class="experiment-selection-bar"><span id="experiment-selection-count">已选 ${state.experimentSelection.size} 个</span><div class="toolbar-group">${button("bulk-add-groups", "添加到分组", "plus", `data-experiment-bulk ${state.experimentSelection.size ? "" : "disabled"}`)}${button("bulk-remove-groups", "移出分组", "folder", `data-experiment-bulk ${state.experimentSelection.size ? "" : "disabled"}`)}${button("clear-experiment-selection", "清空选择", "close", `data-experiment-bulk ${state.experimentSelection.size ? "" : "disabled"}`)}</div></div><p class="experiment-selection-hint field-hint">可跨页选择，最多 200 个；更改筛选会清空选择。分组计数含已归档实验。</p>${data.items.length ? experimentTable(data.items, true) : empty("没有找到匹配的实验", "试试其他关键词，或新建一项实验。")}<footer class="table-footer"><span>共 ${data.total} 个匹配实验 · 第 ${state.page + 1} 页</span><div class="toolbar-group"><button class="button small" data-action="previous-page" ${state.page === 0 ? "disabled" : ""}>上一页</button><button class="button small" data-action="next-page" ${!data.has_more ? "disabled" : ""}>下一页</button></div></footer></section>`
+      )}</select><select id="experiment-group-filter" aria-label="实验分组筛选"><option value="">全部分组</option><option value="ungrouped" ${state.groupFilter === "ungrouped" ? "selected" : ""}>未分组</option>${groups.items.map((item) => `<option value="group:${e(item.name)}" ${state.groupFilter === "group:" + item.name ? "selected" : ""}>${e(item.name)}（${item.count}）</option>`).join("")}${groupQuery.group && !groups.items.some((item) => item.name === groupQuery.group) ? `<option value="${e(state.groupFilter)}" selected>${e(groupQuery.group)}（暂无实验）</option>` : ""}</select></div><label class="checkbox-label"><input id="include-archived" type="checkbox" ${state.archived ? "checked" : ""}>包含已归档</label></div><section class="panel"><div class="experiment-selection-bar"><span id="experiment-selection-count">已选 ${state.experimentSelection.size} 个</span><div class="toolbar-group">${button("bulk-add-groups", "添加到分组", "plus", `data-experiment-bulk ${state.experimentSelection.size ? "" : "disabled"}`)}${button("bulk-remove-groups", "移出分组", "folder", `data-experiment-bulk ${state.experimentSelection.size ? "" : "disabled"}`)}${button("bulk-archive", "批量归档", "archive", `data-experiment-bulk ${state.experimentSelection.size ? "" : "disabled"}`)}${state.archived ? button("bulk-unarchive", "批量取消归档", "refresh", `data-experiment-bulk ${state.experimentSelection.size ? "" : "disabled"}`) : ""}${button("bulk-transfer", "转移工作空间", "folder", `data-experiment-bulk ${state.experimentSelection.size ? "" : "disabled"}`)}${button("clear-experiment-selection", "清空选择", "close", `data-experiment-bulk ${state.experimentSelection.size ? "" : "disabled"}`)}</div></div><p class="experiment-selection-hint field-hint">可跨页选择，最多 200 个；支持批量编组、批量归档与跨工作空间转移。更改筛选会清空选择。</p>${data.items.length ? experimentTable(data.items, true) : empty("没有找到匹配的实验", "试试其他关键词，或新建一项实验。")}<footer class="table-footer"><span>共 ${data.total} 个匹配实验 · 第 ${state.page + 1} 页</span><div class="toolbar-group"><button class="button small" data-action="previous-page" ${state.page === 0 ? "disabled" : ""}>上一页</button><button class="button small" data-action="next-page" ${!data.has_more ? "disabled" : ""}>下一页</button></div></footer></section>`
   );
 }
 
@@ -322,7 +343,8 @@ async function detailPage() {
   state.meta = meta;
   const condCount = (meta.process_conditions || []).length;
   const actions =
-    `<details class="experiment-reuse"><summary class="button">${icon("copy")}复用实验</summary><div class="reuse-menu">${button("duplicate-experiment", "复制实验", "copy")}${button("batch-experiments", "按模板批量生成", "plus")}</div></details>` +
+    `<details class="experiment-reuse"><summary class="button">${icon("copy")}复用 / 管理</summary><div class="reuse-menu">${button("duplicate-experiment", "复制实验", "copy")}${button("batch-experiments", "按模板批量生成", "plus")}${button("transfer-experiment", "转移到其他工作空间", "folder", `data-id="${e(meta.id)}"`)}${button("archive", meta.archived ? "取消归档（恢复）" : "归档实验", "archive")}<button type="button" class="button danger" data-action="delete-experiment" data-id="${e(meta.id)}" ${nasReadOnly() ? 'disabled title="NAS 只读查看，请在编辑主机修改"' : ""}>${icon("trash")}永久删除实验</button></div></details>` +
+    button("archive", meta.archived ? "取消归档" : "归档", "archive") +
     button("edit-experiment", "编辑实验", "edit") +
     button("phone-import", "扫码传入", "upload") +
     button("import", "导入资料", "upload", "", true);
@@ -388,19 +410,22 @@ async function detailPage() {
       }</tbody></table></div></section>`,
     );
   }
+  const ro = nasReadOnly();
+  const inlineBlock = (key, label, value, placeholder, renderFn = scientificHTML) =>
+    `<div class="inline-editable-box${ro ? " readonly" : ""}" ${ro ? "" : `data-action="inline-edit-field" data-field-key="${key}" data-field-label="${e(label)}" title="点击方框直接编辑${e(label)}"`}><p class="prose ${value ? "" : "empty"}${key === "notes" ? " experiment-notes" : ""}">${value ? renderFn(value) : e(placeholder)}</p></div>`;
   const prose = (title, key, name) =>
-    `<section class="panel"><div class="panel-body spaced"><h3 class="section-title">${icon(name)}${title}</h3><p class="prose ${meta[key] ? "" : "empty"}">${scientificHTML(meta[key] || "暂未填写，点击「编辑实验」补充。")}</p></div></section>`;
+    `<section class="panel"><div class="panel-body spaced"><div class="inline-section-head"><h3 class="section-title">${icon(name)}${title}</h3>${ro ? "" : `<button type="button" class="text-button inline-edit-hint" data-action="inline-edit-field" data-field-key="${key}" data-field-label="${e(title)}">${icon("edit")}编辑</button>`}</div>${inlineBlock(key, title, meta[key], "暂未填写，点击此处直接输入。")}</div></section>`;
   const latest = (meta.steps || []).at(-1);
   const latestNote = (meta.journal_blocks || [])
     .filter((entry) => entry.kind === "entry")
     .at(-1);
   return tabPanel(
     `<div id="experiment-parameters">${parameterPanel(meta)}</div><div id="experiment-measurements">${measurementPanel(meta)}</div><div class="detail-grid"><div class="section-stack">
-    <section class="panel findings-panel"><header class="panel-header"><h2>实验结果与下一步</h2><button type="button" class="text-button" data-action="quick-edit-findings">${icon("edit")}快速记录结果与结论</button></header><div class="findings-grid"><div><h3>结果与观察</h3><p class="prose ${meta.results ? "" : "empty"}">${scientificHTML(meta.results || "尚未记录结果，实验过程中可随时补充。")}</p></div><div><h3>结论与下一步</h3><p class="prose ${meta.conclusion ? "" : "empty"}">${scientificHTML(meta.conclusion || "尚未填写结论与后续计划。")}</p></div></div></section>
+    <section class="panel findings-panel"><header class="panel-header"><h2>实验结果与下一步</h2><button type="button" class="text-button" data-action="quick-edit-findings">${icon("edit")}弹窗批量编辑</button></header><div class="findings-grid"><div><div class="inline-section-head"><h3>结果与观察</h3></div>${inlineBlock("results", "结果与观察", meta.results, "尚未记录结果，点击此处直接输入。")}</div><div><div class="inline-section-head"><h3>结论与下一步</h3></div>${inlineBlock("conclusion", "结论与下一步", meta.conclusion, "尚未填写结论与后续计划，点击此处直接输入。")}</div></div></section>
     <div class="context-grid">${prose("实验目的", "purpose", "target")}${prose("测试条件", "conditions", "flask")}</div>
-    <section class="panel"><div class="panel-body spaced"><h3 class="section-title">${icon("tag")}实验标签与备注</h3><div class="tag-line">${tagHTML(meta.tags) || '<span class="muted">暂无标签</span>'}</div><p class="prose experiment-notes">${notesHTML(meta.notes || "暂无备注")}</p></div></section>
+    <section class="panel"><div class="panel-body spaced"><div class="inline-section-head"><h3 class="section-title">${icon("tag")}实验标签与备注</h3>${ro ? "" : `<button type="button" class="text-button inline-edit-hint" data-action="inline-edit-field" data-field-key="notes" data-field-label="实验备注">${icon("edit")}编辑备注</button>`}</div><div class="tag-line">${tagHTML(meta.tags) || '<span class="muted">暂无标签</span>'}</div>${inlineBlock("notes", "实验备注", meta.notes, "暂无备注，点击此处直接输入（支持 **加粗** 与上下标）。", notesHTML)}</div></section>
   </div><aside class="detail-sidebar"><section class="panel"><header class="panel-header"><h2>现场记录</h2><span class="section-count">${(meta.steps || []).length} 步</span></header><div class="panel-body"><p class="latest-step-label">最近的实验步骤</p>${latest ? `<strong class="latest-step-title">${scientificHTML(latest.title || `步骤 ${latest.number}`)}</strong><p class="prose latest-step-text">${scientificHTML(latest.text || "暂无文字记录")}</p><p class="field-hint">${e(date(latest.created_at, true))}</p>` : '<p class="prose empty">还没有步骤，先记录本次操作与条件。</p>'}${latest ? referencesHTML(latest.references) : ""}${latestNote ? `<div class="latest-note"><p class="latest-step-label">最近的日志</p><p class="prose latest-step-text">${scientificHTML(latestNote.text)}</p>${referencesHTML(latestNote.references)}</div>` : ""}<div class="record-actions">${button("add-step", "记录步骤", "plus", "", true)}${button("add-note", "追加日志", "note")}</div></div></section>
-  <section class="panel"><div class="panel-body spaced"><h3 class="section-title">${icon("shield")}资料与归档</h3><p class="prose">文件 ${meta.file_count || 0} 个 · ${size(meta.total_bytes)}</p><dl class="metadata-list"><dt>创建时间</dt><dd>${e(date(meta.created_at, true))}</dd><dt>最近更新</dt><dd>${e(date(meta.updated_at, true))}</dd><dt>实验类别</dt><dd>${e(meta.category || "未填写")}</dd></dl><div class="heading-actions">${button("verify", "校验文件", "shield")}${button("archive", meta.archived ? "恢复实验" : "归档实验", "archive")}<button type="button" class="button danger" data-action="delete-experiment" data-id="${e(meta.id)}" ${nasReadOnly() ? 'disabled title="NAS 只读查看，请在编辑主机修改"' : ""}>${icon("trash")}删除实验</button></div></div></section></aside></div>`,
+  <section class="panel"><div class="panel-body spaced"><h3 class="section-title">${icon("shield")}资料与归档</h3><p class="prose">文件 ${meta.file_count || 0} 个 · ${size(meta.total_bytes)}</p><dl class="metadata-list"><dt>创建时间</dt><dd>${e(date(meta.created_at, true))}</dd><dt>最近更新</dt><dd>${e(date(meta.updated_at, true))}</dd><dt>实验类别</dt><dd>${e(meta.category || "未填写")}</dd></dl><div class="heading-actions">${button("verify", "校验文件", "shield")}${button("transfer-experiment", "转移空间", "folder", `data-id="${e(meta.id)}"`)}${button("archive", meta.archived ? "取消归档" : "归档实验", "archive")}<button type="button" class="button danger" data-action="delete-experiment" data-id="${e(meta.id)}" ${nasReadOnly() ? 'disabled title="NAS 只读查看，请在编辑主机修改"' : ""}>${icon("trash")}删除实验</button></div></div></section></aside></div>`,
   );
 }
 
@@ -408,7 +433,7 @@ function stepsSection(meta) {
   const stepsHTML = (meta.steps || [])
     .map(
       (step) =>
-        `<article class="step-card"><header class="step-header"><span class="step-number">${String(step.number).padStart(2, "0")}</span><div class="step-title"><h3>${scientificHTML(step.title)}</h3><small>${e(step.author || "未署名")} · ${e(date(step.created_at, true))}</small></div><button class="icon-button" data-action="edit-step" data-number="${step.number}" aria-label="编辑步骤 ${step.number}">${icon("edit")}</button></header><p class="prose">${scientificHTML(step.text)}</p>${referencesHTML(step.references)}${step.images?.length ? `<div class="step-images">${step.images.map((image) => `<button data-action="preview-file" data-path="${e(image.path)}"><img src="${e(fileURL(image.path))}" alt="${e(image.name)}" loading="lazy"><span>${e(image.name)}</span></button>`).join("")}</div>` : ""}</article>`,
+        `<article class="step-card"><header class="step-header"><span class="step-number">${String(step.number).padStart(2, "0")}</span><div class="step-title"><h3>${scientificHTML(step.title)}</h3><small>${e(step.author || "未署名")} · ${e(date(step.created_at, true))}</small></div><button class="icon-button" data-action="edit-step" data-number="${step.number}" aria-label="编辑步骤 ${step.number}">${icon("edit")}</button></header><p class="prose">${scientificHTML(step.text)}</p>${referencesHTML(step.references)}${step.images?.length ? `<div class="step-images${step.images.length === 1 ? " single-image" : ""}">${step.images.map((image) => `<button type="button" data-action="preview-file" data-path="${e(image.path)}" title="点击放大查看 ${e(image.name)}"><img src="${e(fileURL(image.path))}" alt="${e(image.name)}" loading="lazy"><span>${e(image.name)}</span></button>`).join("")}</div>` : ""}</article>`,
     )
     .join("");
   return `<div class="toolbar"><span class="muted">按步骤记录操作、观察与过程图片。</span><div class="toolbar-group">${button("add-note", "追加日志", "note")}${button("add-step", "记录步骤", "plus", "", true)}</div></div><div class="detail-grid"><div class="timeline">${stepsHTML || `<div class="panel">${empty("把实验过程记录下来", "每个步骤都可以包含文字、时间与多张过程图片。", button("add-step", "记录第一步", "plus", "", true))}</div>`}</div><aside class="panel"><header class="panel-header"><h2>实验日志</h2>${icon("note")}</header><div class="panel-body"><div class="journal">${journalHTML(meta)}</div>${meta.journal_truncated ? '<p class="field-hint">此处展示前 256 KB，完整日志可从文件资料下载。</p>' : ""}</div></aside></div>`;
@@ -945,5 +970,245 @@ async function openQuickFindingsEditor() {
       await renderPage();
     },
     { wide: true, label: "保存记录", kicker: meta.id },
+  );
+}
+
+function startInlineFieldEdit(trigger, key, label) {
+  if (nasReadOnly() || !state.meta) return;
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed && trigger.classList.contains("inline-editable-box")) {
+    return;
+  }
+  const box = trigger.classList.contains("inline-editable-box")
+    ? trigger
+    : trigger.closest("section, .findings-grid > div")?.querySelector(`.inline-editable-box[data-field-key="${key}"]`);
+  if (!box || box.dataset.editing === "1") return;
+  const originalHTML = box.innerHTML;
+  const originalValue = String(state.meta[key] || "");
+  box.dataset.editing = "1";
+  box.classList.add("editing");
+  box.innerHTML = `<div class="inline-edit-editor">
+    <textarea class="inline-edit-textarea" data-scientific aria-label="编辑${e(label)}" placeholder="请输入${e(label)}…">${e(originalValue)}</textarea>
+    <div class="inline-edit-footer">
+      <span class="field-hint">Ctrl+Enter 保存 · Esc 取消</span>
+      <div class="toolbar-group">
+        <button type="button" class="button small" data-inline-cancel>取消</button>
+        <button type="button" class="button small primary" data-inline-save>保存</button>
+      </div>
+    </div>
+  </div>`;
+  setupScientificInputs();
+  const textarea = box.querySelector(".inline-edit-textarea");
+  const saveBtn = box.querySelector("[data-inline-save]");
+  const cancelBtn = box.querySelector("[data-inline-cancel]");
+  textarea.focus();
+  textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+
+  const restore = () => {
+    delete box.dataset.editing;
+    box.classList.remove("editing");
+    box.innerHTML = originalHTML;
+  };
+  const save = async () => {
+    const nextValue = textarea.value;
+    if (nextValue === originalValue) {
+      restore();
+      return;
+    }
+    saveBtn.disabled = true;
+    cancelBtn.disabled = true;
+    saveBtn.textContent = "保存中…";
+    try {
+      const fresh = await api("experiment?" + query({ exp_id: state.expId }));
+      await runAction("experiments.update", {
+        exp_id: fresh.id,
+        expected_revision: fresh.revision,
+        changes: { [key]: nextValue },
+      });
+      toast(`${label}已保存`);
+      await renderPage();
+    } catch (error) {
+      saveBtn.disabled = false;
+      cancelBtn.disabled = false;
+      saveBtn.textContent = "保存";
+      toast(errorText(error), true);
+    }
+  };
+
+  const editorEl = box.querySelector(".inline-edit-editor");
+  editorEl.addEventListener("click", (ev) => ev.stopPropagation());
+  cancelBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    restore();
+  });
+  saveBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    save();
+  });
+  textarea.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      save();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      restore();
+    }
+  });
+}
+
+async function toggleRowArchive(expId) {
+  const meta = await api("experiment?" + query({ exp_id: expId }));
+  const verb = meta.archived ? "取消归档（恢复为已完成状态）" : "归档此实验（保留全部数据与文件）";
+  if (!confirm(`确定${verb}？\n${meta.id} · ${meta.title}`)) return;
+  await runAction("experiments.archive", {
+    exp_id: meta.id,
+    archived: !meta.archived,
+    expected_revision: meta.revision,
+  });
+  toast(meta.archived ? `已取消归档 ${meta.id}` : `已归档 ${meta.id}`);
+  await renderPage();
+}
+
+async function openBulkArchive(archived) {
+  const ids = [...state.experimentSelection];
+  if (!ids.length) throw new Error("请先勾选要操作的实验");
+  const verb = archived ? "批量归档" : "批量取消归档";
+  openDialog(
+    `${verb} ${ids.length} 个实验`,
+    `<div class="alert">${icon("archive")}${archived ? "归档后实验会从默认列表隐藏（勾选「包含已归档」可随时查看和恢复），全部原始文件、工艺条件和日志均完整保留。" : "取消归档后，已归档的实验将恢复为「已完成」状态并重新显示在默认列表中。"}</div>
+    <ul class="group-selection-preview">${ids
+      .slice(0, 8)
+      .map((id) => `<li>${e(state.experimentLabels.get(id) || id)}</li>`)
+      .join("")}${ids.length > 8 ? `<li>还有 ${ids.length - 8} 个实验…</li>` : ""}</ul>`,
+    async () => {
+      closeDialog(true);
+      $("task-panel").hidden = false;
+      const result = await runAction("experiments.bulk_archive", {
+        exp_ids: ids,
+        archived,
+      });
+      $("task-panel").hidden = true;
+      clearExperimentSelection();
+      toast(
+        `${verb}完成：更新 ${result.updated} 个${result.skipped ? `，跳过 ${result.skipped} 个` : ""}`,
+      );
+      await renderPage();
+    },
+    { label: `确认${verb}`, kicker: "批量管理" },
+  );
+}
+
+async function openTransferExperiments(expIds) {
+  const ids = (expIds || []).filter(Boolean);
+  if (!ids.length) throw new Error("请先选择要转移的实验");
+  const preview = await api(
+    "transfer-preview?" + query({ exp_ids: JSON.stringify(ids) }),
+  );
+  const availableTargets = (preview.workspaces || []).filter((w) => w.available);
+  if (!availableTargets.length) {
+    openDialog(
+      "转移实验到其他工作空间",
+      `<div class="alert">${icon("folder")}当前实验库还没有其他可用的工作空间。请先点击左侧「工作空间」新建目标工作空间，再回来转移实验。</div>`,
+      null,
+      { kicker: "跨工作空间转移" },
+    );
+    return;
+  }
+
+  const totalFiles = preview.items.reduce((acc, i) => acc + (i.file_count || 0), 0);
+  const totalBytes = preview.items.reduce((acc, i) => acc + (i.total_bytes || 0), 0);
+  const refWarnings = [];
+  if (preview.incoming_references?.length) {
+    refWarnings.push(
+      `本工作空间内有其他实验引用了待转移实验的文件（${preview.incoming_references.length} 处）：${preview.incoming_references
+        .slice(0, 5)
+        .map((r) => `${r.exp_id} 引用 ${r.target_exp_id}/${r.path}`)
+        .join("；")}`,
+    );
+  }
+  if (preview.outgoing_references?.length) {
+    refWarnings.push(
+      `待转移实验的步骤/日志引用了原工作空间其他实验的文件（${preview.outgoing_references.length} 处），转移后跨空间引用会显示为缺失。`,
+    );
+  }
+
+  openDialog(
+    ids.length === 1 ? "转移实验到其他工作空间" : `批量转移 ${ids.length} 个实验到其他工作空间`,
+    `<p class="prose">从当前工作空间「<strong>${scientificHTML(preview.current_workspace.name)}</strong>」安全转移实验目录、原始文件、工艺条件、步骤日志与分组到目标工作空间。</p>
+    <div class="form-grid">
+      <div class="form-field wide">
+        <label for="transfer-target-ws">选择目标工作空间</label>
+        <select id="transfer-target-ws" name="target_workspace_id" data-picker-filter>
+          ${availableTargets.map((w) => `<option value="${e(w.id)}">${e(w.name)}${w.project && w.project !== w.name ? " · " + e(w.project) : ""}</option>`).join("")}
+        </select>
+      </div>
+    </div>
+    <div id="transfer-rename-note"></div>
+    ${refWarnings.length ? `<div class="alert warning">${refWarnings.map((w) => `<p>${e(w)}</p>`).join("")}</div>` : ""}
+    <div class="verify-grid">
+      <div><strong>${preview.items.length}</strong><small>待转移实验</small></div>
+      <div><strong>${totalFiles}</strong><small>实验文件数</small></div>
+      <div><strong>${size(totalBytes)}</strong><small>预计搬运数据量</small></div>
+    </div>
+    <ul class="result-list">${preview.items.slice(0, 12).map((item) => `<li><span class="mono">${e(item.exp_id)}</span> · ${e(item.title)}（${item.file_count} 文件 · ${item.condition_count} 组工艺条件）</li>`).join("")}${preview.items.length > 12 ? `<li>还有 ${preview.items.length - 12} 个实验…</li>` : ""}</ul>
+    <p class="field-hint">转移会先将完整目录复制到目标工作空间并建立索引，确认无误后再清理原工作空间目录；若目标空间存在相同实验编号，会自动重新编号并保留记录。</p>`,
+    async (form) => {
+      const targetId = String(form.get("target_workspace_id") || "").trim();
+      if (!targetId) throw new Error("请选择目标工作空间");
+      closeDialog(true);
+      $("task-panel").hidden = false;
+      const result = await runAction("experiments.transfer", {
+        exp_ids: ids,
+        target_workspace_id: targetId,
+      });
+      $("task-panel").hidden = true;
+      for (const id of ids) {
+        state.experimentSelection.delete(id);
+        state.experimentLabels.delete(id);
+      }
+      showTransferResult(result);
+      if (state.view === "experiment" && ids.includes(state.expId)) {
+        state.expId = "";
+        await navigate("experiments", "");
+      } else {
+        await renderPage();
+      }
+    },
+    { wide: true, label: "确认转移实验", kicker: "跨工作空间转移" },
+  );
+
+  const dialog = state.dialog;
+  const controller = new AbortController();
+  dialog.cleanup = () => controller.abort();
+  const checkRenames = async () => {
+    const targetId = $("transfer-target-ws")?.value;
+    if (!targetId) return;
+    try {
+      const check = await api(
+        "transfer-preview?" + query({ exp_ids: JSON.stringify(ids), target_workspace_id: targetId }),
+        { signal: controller.signal },
+      );
+      if (state.dialog !== dialog) return;
+      const colliding = (check.items || []).filter((i) => i.will_rename);
+      $("transfer-rename-note").innerHTML = colliding.length
+        ? `<div class="alert warning">目标工作空间已存在相同编号（${colliding.map((i) => e(i.exp_id)).join("、")}），转移时将自动分配新编号并在变更记录中注明原编号。</div>`
+        : "";
+    } catch {}
+  };
+  $("transfer-target-ws").addEventListener("change", checkRenames, { signal: controller.signal });
+  await checkRenames();
+}
+
+function showTransferResult(result) {
+  $("task-panel").hidden = true;
+  const items = result.transferred || [];
+  const target = result.target_workspace || {};
+  openDialog(
+    "实验已转移至目标工作空间",
+    `<div class="alert success">已将 ${items.length} 个实验从「${e(result.source_workspace?.name || "原工作空间")}」安全转移至「<strong>${e(target.name || "目标工作空间")}</strong>」。</div>
+    <ul class="result-list">${items.map((item) => `<li><span class="mono">${e(item.old_id)}</span>${item.renamed ? ` → <strong class="mono">${e(item.new_id)}</strong>（已自动重编）` : ""} · ${e(item.title)}（${item.files} 个文件 · ${size(item.bytes)}）</li>`).join("")}</ul>
+    <div class="heading-actions">${target.id ? button("select-workspace", `切换到「${target.name}」查看`, "folder", `data-id="${e(target.id)}"`, true) : ""}</div>`,
+    null,
+    { wide: true, kicker: "跨工作空间转移" },
   );
 }

@@ -55,6 +55,7 @@ def snapshots(target):
             "created_at": manifest.get("created_at") or "",
             "kind": manifest.get("kind") or "incremental",
             "scope": scope,
+            "selection": manifest.get("selection") or "all",
             "workspaces": [{"id": str(w.get("id", "")), "name": str(w.get("name", ""))} for w in ws_list if isinstance(w, dict)],
             "files": len(files),
             "bytes": total if type(total) is int and total >= 0 else None,

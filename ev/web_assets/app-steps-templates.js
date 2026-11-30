@@ -57,7 +57,10 @@ async function openInstrumentEditor(groupId = "") {
   );
 }
 async function openMeasurementEditor(groupId, runId = "", copy = false) {
-  const meta = await api("experiment?" + query({ exp_id: state.expId }));
+  const [meta, filesData] = await Promise.all([
+    api("experiment?" + query({ exp_id: state.expId })),
+    api("files?" + query({ exp_id: state.expId, limit: 500 })),
+  ]);
   const groups = structuredClone(meta.measurement_groups || []);
   const group = groups.find((item) => item.id === groupId);
   const previous = group?.runs.find((item) => item.id === runId);
@@ -71,38 +74,208 @@ async function openMeasurementEditor(groupId, runId = "", copy = false) {
     .toISOString()
     .slice(0, 16);
   const original = previous?.params || {};
+  const existingPaths = new Set(
+    previous && !copy ? (previous.files || []).map((f) => f.path) : [],
+  );
+  const pendingFiles = [];
+  const availableFiles = (filesData.items || []).filter((f) => !f.missing);
+
   openDialog(
     previous && !copy ? "编辑测量" : "记录测量",
-    `<p class="prose">${scientificHTML(group.name)} · 型号 ${scientificHTML(group.model || "未记录")}</p><div class="form-grid measurement-form">${field("measurement_name", "测量组名称", previous ? previous.name + (copy ? "（复测）" : "") : `第 ${group.runs.length + 1} 次测量`, { required: true, wide: true, hint: "例如：退火前、退火后、对照组、第二次复测。" })}${field("measurement_time", "测量时间", localTime, { type: "datetime-local", required: true })}${field("measurement_operator", "测量操作人", previous && !copy ? previous.operator : state.session.operator)}</div><div class="form-divider">本次测量参数</div><div id="parameter-rows">${
+    `<p class="prose">${scientificHTML(group.name)} · 型号 ${scientificHTML(group.model || "未记录")}</p>
+    <div class="form-grid measurement-form">${field("measurement_name", "测量组名称", previous ? previous.name + (copy ? "（复测）" : "") : `第 ${group.runs.length + 1} 次测量`, { required: true, wide: true, hint: "例如：退火前、退火后、对照组、第二次复测。" })}${field("measurement_time", "测量时间", localTime, { type: "datetime-local", required: true })}${field("measurement_operator", "测量操作人", previous && !copy ? previous.operator : state.session.operator)}</div>
+    <div class="form-divider">本次测量参数（可选，参数与结果文件至少填写一项）</div>
+    <div id="parameter-rows">${
       Object.entries(original)
         .map(([key, value]) => parameterRow(key, value))
         .join("") || parameterRow()
-    }</div><button type="button" class="button small" data-action="add-parameter">${icon("plus")}添加参数</button>`,
+    }</div>
+    <button type="button" class="button small" data-action="add-parameter">${icon("plus")}添加参数</button>
+    <div class="form-divider">本次测量结果文件（可选：CSV / TXT / 光谱 / 图片 / PDF 等）</div>
+    <div class="toolbar-group measurement-file-actions">
+      <button type="button" class="button small" id="m-upload-files-btn">${icon("upload")}上传本地结果文件</button>
+      <button type="button" class="button small" id="m-toggle-existing-btn">${icon("folder")}关联本实验已有文件（${availableFiles.length}）</button>
+    </div>
+    <div id="m-selected-files" class="measurement-selected-files"></div>
+    <div id="m-existing-picker" class="measurement-file-picker" hidden>
+      <input id="m-existing-filter" type="search" placeholder="搜索本实验文件名或标签…" data-picker-filter>
+      <div id="m-existing-list" class="measurement-existing-list"></div>
+    </div>`,
     async (form) => {
+      const dialog = state.dialog;
       const params = collectParameters(original);
-      if (!Object.keys(params).length)
-        throw new Error("请至少记录一项测量参数");
-      const item = {
-        id: previous && !copy ? previous.id : uuid(),
-        name: String(form.get("measurement_name")).trim(),
-        measured_at: new Date(
-          String(form.get("measurement_time")),
-        ).toISOString(),
+      if (!Object.keys(params).length && !existingPaths.size && !pendingFiles.length)
+        throw new Error("请至少填写一项测量参数，或上传 / 关联一个结果文件");
+      const name = String(form.get("measurement_name") || "").trim();
+      if (!name) throw new Error("请填写测量组名称");
+      const uploadIds = [];
+      for (const file of pendingFiles) {
+        const uploaded = await uploadFile(
+          { file, relative: file.name, tagsText: "" },
+          meta.id,
+          false,
+        );
+        uploadIds.push(uploaded.id);
+      }
+      const payload = {
+        exp_id: meta.id,
+        expected_revision: meta.revision,
+        group_id: group.id,
+        name,
+        measured_at: new Date(String(form.get("measurement_time"))).toISOString(),
         operator: String(form.get("measurement_operator") || "").trim(),
         params,
+        existing_paths: [...existingPaths],
+        upload_ids: uploadIds,
       };
-      if (!item.name) throw new Error("请填写测量组名称");
-      const runs =
-        previous && !copy
-          ? group.runs.map((value) => (value.id === previous.id ? item : value))
-          : [...group.runs, item];
-      const next = groups.map((value) =>
-        value.id === group.id ? { ...value, runs } : value,
-      );
-      await saveMeasurements(meta, next, state.dialog);
+      if (previous && !copy) payload.run_id = previous.id;
+      await runAction("measurements.save_run", payload);
+      if (state.dialog === dialog) closeDialog(true);
+      toast("仪器与测量记录已保存");
+      await renderPage();
     },
     { wide: true, label: "保存测量", kicker: meta.id },
   );
+
+  const controller = new AbortController();
+  state.dialog.cleanup = () => controller.abort();
+
+  const renderSelected = () => {
+    const chips = [
+      ...[...existingPaths].map(
+        (rel) =>
+          `<span class="measurement-edit-chip">${icon("file")}<span title="${e(rel)}">${e(rel.split("/").pop())}</span><button type="button" class="icon-button" data-m-remove-existing="${e(rel)}" aria-label="移出 ${e(rel)}">${icon("close")}</button></span>`,
+      ),
+      ...pendingFiles.map(
+        (f, idx) =>
+          `<span class="measurement-edit-chip pending">${icon("upload")}<span title="${e(f.name)}">${e(f.name)}（待上传 · ${size(f.size)}）</span><button type="button" class="icon-button" data-m-remove-pending="${idx}" aria-label="取消上传 ${e(f.name)}">${icon("close")}</button></span>`,
+      ),
+    ];
+    $("m-selected-files").innerHTML = chips.length
+      ? chips.join("")
+      : '<p class="field-hint">尚未关联结果文件。可直接上传本地结果文件，或从本实验已有文件中勾选。</p>';
+  };
+
+  const renderExisting = () => {
+    const q = ($("m-existing-filter")?.value || "").trim().toLowerCase();
+    const list = availableFiles.filter(
+      (f) =>
+        !q ||
+        f.relpath.toLowerCase().includes(q) ||
+        (f.tags || []).some((t) => t.toLowerCase().includes(q)),
+    );
+    $("m-existing-list").innerHTML = list.length
+      ? list
+          .slice(0, 80)
+          .map(
+            (f) =>
+              `<label class="checkbox-label"><input type="checkbox" data-m-existing-check="${e(f.relpath)}" ${existingPaths.has(f.relpath) ? "checked" : ""}><span>${e(f.relpath)} <small class="muted">(${size(f.size)})</small></span></label>`,
+          )
+          .join("")
+      : '<p class="field-hint">没有匹配的已有文件</p>';
+  };
+
+  $("m-upload-files-btn").addEventListener(
+    "click",
+    () => {
+      pickLocalFiles((fileList) => {
+        for (const f of fileList) pendingFiles.push(f);
+        if (state.dialog) state.dialog.dirty = true;
+        renderSelected();
+      });
+    },
+    { signal: controller.signal },
+  );
+  $("m-toggle-existing-btn").addEventListener(
+    "click",
+    () => {
+      const picker = $("m-existing-picker");
+      picker.hidden = !picker.hidden;
+      if (!picker.hidden) renderExisting();
+    },
+    { signal: controller.signal },
+  );
+  $("m-existing-filter").addEventListener("input", renderExisting, {
+    signal: controller.signal,
+  });
+  $("m-existing-list").addEventListener(
+    "change",
+    (event) => {
+      const box = event.target;
+      if (!(box instanceof HTMLInputElement) || !box.dataset.mExistingCheck) return;
+      if (box.checked) existingPaths.add(box.dataset.mExistingCheck);
+      else existingPaths.delete(box.dataset.mExistingCheck);
+      if (state.dialog) state.dialog.dirty = true;
+      renderSelected();
+    },
+    { signal: controller.signal },
+  );
+  $("m-selected-files").addEventListener(
+    "click",
+    (event) => {
+      const btn = event.target.closest("button");
+      if (!btn) return;
+      if (btn.dataset.mRemoveExisting) {
+        existingPaths.delete(btn.dataset.mRemoveExisting);
+        if (state.dialog) state.dialog.dirty = true;
+        renderSelected();
+        if (!$("m-existing-picker").hidden) renderExisting();
+      } else if (btn.dataset.mRemovePending !== undefined) {
+        pendingFiles.splice(Number(btn.dataset.mRemovePending), 1);
+        if (state.dialog) state.dialog.dirty = true;
+        renderSelected();
+      }
+    },
+    { signal: controller.signal },
+  );
+  renderSelected();
+}
+async function deleteMeasurement(groupId, runId) {
+  const meta = await api("experiment?" + query({ exp_id: state.expId }));
+  const groups = structuredClone(meta.measurement_groups || []);
+  const group = groups.find((item) => item.id === groupId);
+  const run = group?.runs.find((item) => item.id === runId);
+  if (!group || !run) throw new Error("仪器或测量记录不存在，请刷新后重试");
+  const paramCount = Object.keys(run.params || {}).length;
+  if (
+    !confirm(
+      `确定删除仪器「${group.name}」的测量记录「${run.name}」（共 ${paramCount} 项参数）？此操作不可直接撤销。`,
+    )
+  )
+    return;
+  const next = groups.map((value) =>
+    value.id === group.id
+      ? { ...value, runs: value.runs.filter((item) => item.id !== runId) }
+      : value,
+  );
+  await runAction("experiments.update", {
+    exp_id: meta.id,
+    expected_revision: meta.revision,
+    changes: { measurement_groups: next },
+  });
+  toast(`已删除测量记录「${run.name}」`);
+  await renderPage();
+}
+async function deleteInstrument(groupId) {
+  const meta = await api("experiment?" + query({ exp_id: state.expId }));
+  const groups = structuredClone(meta.measurement_groups || []);
+  const group = groups.find((item) => item.id === groupId);
+  if (!group) throw new Error("仪器记录不存在，请刷新后重试");
+  const runCount = (group.runs || []).length;
+  if (
+    !confirm(
+      `确定删除仪器「${group.name}」${runCount ? `及其全部 ${runCount} 组测量记录` : ""}？此操作不可直接撤销。`,
+    )
+  )
+    return;
+  const next = groups.filter((value) => value.id !== groupId);
+  await runAction("experiments.update", {
+    exp_id: meta.id,
+    expected_revision: meta.revision,
+    changes: { measurement_groups: next },
+  });
+  toast(`已删除仪器「${group.name}」`);
+  await renderPage();
 }
 function statusButton(record) {
   return record.archived || record.status === "archived"
@@ -523,7 +696,11 @@ async function openExperimentEditor(edit = false) {
       );
       closeDialog(true);
       toast(edit ? "实验记录已保存" : "实验已创建");
-      navigate("experiment", result.id);
+      if (edit && state.view === "experiment" && state.expId === result.id) {
+        await renderPage();
+      } else {
+        navigate("experiment", result.id, edit ? state.tab : "conditions");
+      }
     },
     {
       wide: true,

@@ -20,7 +20,7 @@ from .workspaces import WorkspaceRegistry
 from .file_tags import normalize_tags
 from .importer import ImportItem, file_kind, import_items, set_file_tags
 from .rich_text import search_text
-from .measurements import GROUPS_SCHEMA
+from .measurements import GROUPS_SCHEMA, normalize as normalize_measurements
 from .conditions import CONDITIONS_SCHEMA, CONDITION_STATUSES, KV_MAP as COND_KV_MAP, ASSET as COND_ASSET
 from .ui import Console
 from .util import now_iso, read_json, sha256_file, write_json
@@ -91,6 +91,8 @@ SCHEMAS = {
     "experiments.create": obj(FIELDS, ["title"]),
     "experiments.update": obj({**EXPERIMENT, **REVISION, "changes": {**obj({**FIELDS, "results": TEXT, "conclusion": TEXT}), "minProperties": 1}}, ["exp_id", "changes"]),
     "experiments.archive": obj({**EXPERIMENT, **REVISION, "archived": {"type": "boolean"}}, ["exp_id", "archived"]),
+    "experiments.bulk_archive": obj({"exp_ids": {"type": "array", "minItems": 1, "maxItems": 200, "uniqueItems": True, "items": ID}, "archived": {"type": "boolean"}}, ["exp_ids", "archived"]),
+    "experiments.transfer": obj({"exp_ids": {"type": "array", "minItems": 1, "maxItems": 200, "uniqueItems": True, "items": ID}, "target_workspace_id": {**SHORT, "minLength": 1}}, ["exp_ids", "target_workspace_id"]),
     "experiments.delete": obj({**EXPERIMENT, **REVISION, "confirmation": {"const": "DELETE"}}, ["exp_id", "confirmation"]),
     "experiments.duplicate": obj({**TEMPLATE_OPTIONS,"changes":obj(TEMPLATE_FIELDS)},["exp_id"]),
     "experiments.batch": obj({**TEMPLATE_OPTIONS,"variants":{"type":"array","minItems":1,"maxItems":100,"items":obj(TEMPLATE_FIELDS,["title"]) }},["exp_id","variants"]),
@@ -108,7 +110,8 @@ SCHEMAS = {
     "files.remove": obj({**EXPERIMENT, **REVISION, "paths": PATHS, "confirmation": {"const": "DELETE"}}, ["exp_id", "paths", "confirmation"]),
     "experiments.scan": obj(EXPERIMENT, ["exp_id"]),
     "experiments.verify": obj(EXPERIMENT, ["exp_id"]),
-    "backup.create": obj({"target": {**SHORT, "minLength": 1}, "scope": {"enum": ["vault", "workspace"]}}, ["target"]),
+    "backup.create": obj({"target": {**SHORT, "minLength": 1}, "scope": {"enum": ["vault", "workspace"]},
+                          "workspace_ids": {"type": "array", "minItems": 1, "maxItems": 200, "uniqueItems": True, "items": SHORT}}, ["target"]),
     "backup.restore": obj(BACKUP_RESTORE, ["snapshot", "destination"]),
     "backup.restore_inplace": obj(BACKUP_RESTORE_INPLACE, ["snapshot", "mode"]),
     "nas.sync": obj(NAS_SYNC, ["direction"]),
@@ -130,6 +133,17 @@ SCHEMAS = {
     "conditions.reorder": obj({**EXPERIMENT, **REVISION, "order": {"type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True, "items": COND_ID}}, ["exp_id", "order"]),
     "conditions.delete": obj({**EXPERIMENT, **REVISION, "cond_id": COND_ID}, ["exp_id", "cond_id"]),
     "conditions.export": obj({**EXPERIMENT, "format": {"enum": ["xlsx", "csv", "md"]}, "cond_ids": {"type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True, "items": COND_ID}}, ["exp_id", "format"]),
+    "measurements.save_run": obj({
+        **EXPERIMENT, **REVISION,
+        "group_id": COND_ID,
+        "run_id": COND_ID,
+        "name": {**SHORT, "minLength": 1, "pattern": r"\S"},
+        "measured_at": SHORT,
+        "operator": SHORT,
+        "params": COND_KV_MAP,
+        "existing_paths": {**PATHS, "minItems": 0},
+        "upload_ids": UPLOADS,
+    }, ["exp_id", "group_id", "name", "measured_at"]),
 }
 VALIDATORS = {name: Draft202012Validator(schema, format_checker=FormatChecker()) for name, schema in SCHEMAS.items()}
 
@@ -367,6 +381,64 @@ class WebService:
                     "revision": sha256_file(folder / ex.META_NAME),
                     "external_references": ext_refs,
                 }
+            if name == "transfer-preview":
+                try:
+                    exp_ids = json.loads(query.get("exp_ids", "[]"))
+                except json.JSONDecodeError:
+                    raise WebError("实验列表参数无效") from None
+                if not isinstance(exp_ids, list) or not exp_ids or len(exp_ids) > 200:
+                    raise WebError("请选择 1–200 个要转移的实验")
+                target_ws_id = query.get("target_workspace_id", "").strip()
+                all_ws = WorkspaceRegistry(self.sync_root, read_only=True).list()["items"]
+                current_ws = next((w for w in all_ws if Path(w["root"]).resolve() == self.root.resolve()), None)
+                current_ws_id = current_ws["id"] if current_ws else "default"
+                other_ws = [
+                    {"id": w["id"], "name": w["name"], "project": w.get("project", ""), "available": w["available"]}
+                    for w in all_ws if w["id"] != current_ws_id
+                ]
+                target_existing_ids = set()
+                if target_ws_id:
+                    target_ws = next((w for w in all_ws if w["id"] == target_ws_id and w["available"]), None)
+                    if target_ws:
+                        tctx = config.load(Path(target_ws["root"]))
+                        try:
+                            target_existing_ids = ex._target_exp_ids(tctx)
+                        finally:
+                            if tctx._db is not None:
+                                tctx.db.close()
+                selected_set = set(exp_ids)
+                items = []
+                incoming_refs = []
+                outgoing_refs = []
+                for eid in exp_ids:
+                    rec = self.record(ctx, eid)
+                    folder = ex.exp_dir(ctx, rec)
+                    meta = ex.load_meta(folder) or {}
+                    files = ctx.db.files_of(eid, include_missing=False)
+                    items.append({
+                        "exp_id": eid,
+                        "title": meta.get("title") or rec.get("title") or eid,
+                        "date": meta.get("date") or rec.get("date") or "",
+                        "file_count": len([f for f in files if f.get("role") != "meta"]),
+                        "total_bytes": sum(int(f.get("size", 0)) for f in files),
+                        "condition_count": len(meta.get("process_conditions") or []),
+                        "will_rename": eid in target_existing_ids,
+                    })
+                    for ref in references.external_incoming(ctx, eid):
+                        if ref["exp_id"] not in selected_set:
+                            incoming_refs.append({**ref, "target_exp_id": eid})
+                    for block in [*(meta.get("steps") or []), *(meta.get("journal_entries") or [])]:
+                        for ref in block.get("references") or []:
+                            ref_exp = ref.get("exp_id", "")
+                            if ref_exp and ref_exp != eid and ref_exp not in selected_set:
+                                outgoing_refs.append({"from_exp_id": eid, "to_exp_id": ref_exp, "path": ref.get("path", "")})
+                return {
+                    "current_workspace": {"id": current_ws_id, "name": current_ws["name"] if current_ws else "默认工作空间"},
+                    "workspaces": other_ws,
+                    "items": items,
+                    "incoming_references": incoming_refs[:20],
+                    "outgoing_references": outgoing_refs[:20],
+                }
             if name == "backups":
                 with self.vault_context() as vctx:
                     targets = []
@@ -384,11 +456,13 @@ class WebService:
                         })
                     history = vctx.db.backups(limit=100)
                 workspaces = WorkspaceRegistry(self.sync_root, read_only=True).list()["items"]
+                cur_ws = next((w for w in workspaces if Path(w["root"]).resolve() == self.root.resolve()), None)
                 return {
                     "targets": targets,
                     "history": history,
                     "vault_root": str(self.sync_root),
                     "is_subworkspace": self.root != self.sync_root,
+                    "current_workspace_id": cur_ws["id"] if cur_ws else "default",
                     "workspaces": [{"id": w["id"], "name": w["name"], "available": w["available"]} for w in workspaces],
                 }
         raise WebError("接口不存在", status=404)
@@ -732,6 +806,7 @@ class WebService:
                     )
             elif op == "backup.create":
                 scope = arguments.get("scope", "vault")
+                workspace_ids = arguments.get("workspace_ids")
                 with self.vault_context() as vctx:
                     target = vctx.target_by_name(arguments["target"])
                     if not target or not target.get("enabled", True):
@@ -742,6 +817,11 @@ class WebService:
                     destination.mkdir(parents=True, exist_ok=True)
                     if scope == "vault":
                         with self.lock_all_workspaces() as ws_items:
+                            available_ids = {ws["id"] for ws in ws_items if ws.get("available")}
+                            if workspace_ids:
+                                missing_ws = [wid for wid in workspace_ids if wid not in available_ids]
+                                if missing_ws:
+                                    raise WebError("所选工作空间不存在或当前不可用")
                             for ws in ws_items:
                                 if ws.get("available"):
                                     wctx = config.load(Path(ws["root"]))
@@ -754,6 +834,7 @@ class WebService:
                             with FileLock(str(destination / ".expvault-harness.lock"), timeout=0):
                                 result = backup.backup_vault(
                                     vctx, destination, workspaces=ws_items,
+                                    workspace_ids=workspace_ids,
                                     name=target["name"], prune=False, progress=progress,
                                 )
                     else:
@@ -764,8 +845,77 @@ class WebService:
                                 result = backup.backup(ctx, destination, name=target["name"], prune=False, progress=progress)
                 if result["stats"]["errors"]:
                     raise WebError("部分文件备份失败，请检查结果", data=result)
-                scope_text = f'全库（{len(result.get("workspaces") or [])} 个工作空间）' if scope == "vault" else "当前工作空间"
+                ws_cnt = len(result.get("workspaces") or [])
+                if scope == "vault" and result.get("selection") == "custom":
+                    scope_text = f"自选 {ws_cnt} 个工作空间"
+                elif scope == "vault":
+                    scope_text = f"全库（{ws_cnt} 个工作空间）"
+                else:
+                    scope_text = "当前工作空间"
                 job.update(status="succeeded", result=result, message=f'{scope_text}备份完成 · {result["stats"]["files"]} 个文件')
+            elif op == "experiments.transfer":
+                target_ws_id = arguments["target_workspace_id"]
+                reg = WorkspaceRegistry(self.sync_root, read_only=True)
+                all_ws = reg.list()["items"]
+                src_ws = next((w for w in all_ws if Path(w["root"]).resolve() == self.root.resolve()), None)
+                tgt_ws = next((w for w in all_ws if w["id"] == target_ws_id), None)
+                if not tgt_ws or not tgt_ws.get("available"):
+                    raise WebError("目标工作空间不存在或不可用")
+                tgt_root = Path(tgt_ws["root"]).resolve()
+                if tgt_root == self.root.resolve():
+                    raise WebError("目标工作空间不能与当前工作空间相同")
+                src_ws_name = src_ws["name"] if src_ws else "默认工作空间"
+                tgt_ws_name = tgt_ws["name"]
+                with self.context() as src_ctx:
+                    tgt_ctx = config.load(tgt_root)
+                    if self.nas_mode:
+                        tgt_ctx._nas_read_only = self.nas_mode == "viewer"
+                    tgt_ctx._actor = dict(src_ctx._actor)
+                    tgt_ctx.con = Console(quiet=True, color=False)
+                    try:
+                        locks = sorted({
+                            str((src_ctx.meta_dir / "harness.lock").resolve()),
+                            str((tgt_ctx.meta_dir / "harness.lock").resolve()),
+                        })
+                        with ExitStack() as stack:
+                            for lp in locks:
+                                Path(lp).parent.mkdir(parents=True, exist_ok=True)
+                                stack.enter_context(FileLock(lp, timeout=0))
+                            exp_ids = arguments["exp_ids"]
+                            records = [self.record(src_ctx, eid) for eid in exp_ids]
+                            reserved_ids = {r["id"] for r in records}
+                            transferred = []
+                            for idx, rec in enumerate(records, start=1):
+                                progress(idx - 1, max(len(records), 1), f'正在转移 {idx}/{len(records)} · {rec["id"]}')
+                                for item in self.uploads(rec["id"]):
+                                    try:
+                                        self.discard_upload(item["id"], rec["id"])
+                                    except WebError:
+                                        pass
+                                transferred.append(
+                                    ex.transfer_experiment(
+                                        src_ctx, tgt_ctx, rec,
+                                        src_ws_name=src_ws_name, tgt_ws_name=tgt_ws_name,
+                                        reserved_ids=reserved_ids,
+                                    )
+                                )
+                            if self.nas_mode == "writer":
+                                nas.publish_checksums(src_ctx)
+                                nas.publish_checksums(tgt_ctx)
+                    finally:
+                        if tgt_ctx._db is not None:
+                            tgt_ctx.db.close()
+                result = {
+                    "transferred": transferred,
+                    "count": len(transferred),
+                    "target_workspace": {"id": tgt_ws["id"], "name": tgt_ws_name},
+                    "source_workspace": {"id": src_ws["id"] if src_ws else "default", "name": src_ws_name},
+                }
+                job.update(
+                    status="succeeded",
+                    result=result,
+                    message=f'已将 {len(transferred)} 个实验转移到「{tgt_ws_name}」',
+                )
             elif op == "nas.sync":
                 if self.nas_mode:
                     raise WebError("当前打开的是 NAS 实验库，请在本机实验库中执行同步到 NAS")
@@ -813,10 +963,16 @@ class WebService:
                 job.update(status="succeeded", result={"updated": len(arguments["paths"])}, message="文件标签已保存")
             else:
                 with self.context() as ctx, FileLock(str(ctx.meta_dir / "harness.lock"), timeout=0):
-                    result = self.execute(ctx, op, arguments, progress=progress) if op in ("experiments.batch","experiments.groups","groups.rename","groups.dissolve") else self.execute(ctx, op, arguments)
-                message=f'已更新 {result["updated"]} 个实验的分组' if op in ("experiments.groups","groups.rename","groups.dissolve") else "操作已完成"
+                    result = self.execute(ctx, op, arguments, progress=progress) if op in ("experiments.batch","experiments.groups","experiments.bulk_archive","groups.rename","groups.dissolve") else self.execute(ctx, op, arguments)
+                if op == "experiments.bulk_archive":
+                    verb = "归档" if result.get("archived") else "取消归档"
+                    message = f'已批量{verb} {result["updated"]} 个实验'
+                elif op in ("experiments.groups", "groups.rename", "groups.dissolve"):
+                    message = f'已更新 {result["updated"]} 个实验的分组'
+                else:
+                    message = "操作已完成"
                 job.update(status="succeeded", result=result, message=message)
-            if op not in ("backup.restore", "backup.restore_inplace", "nas.sync") and self.nas_mode == "writer" and job.get("status") in ("succeeded", "partial", "cancelled"):
+            if op not in ("backup.restore", "backup.restore_inplace", "nas.sync", "experiments.transfer") and self.nas_mode == "writer" and job.get("status") in ("succeeded", "partial", "cancelled"):
                 from . import nas
                 with self.context() as ctx:
                     nas.publish_checksums(ctx)
@@ -875,6 +1031,19 @@ class WebService:
         shutil.rmtree(path.parent)
 
     def execute(self, ctx, operation, args, *, progress=None):
+        if operation == "experiments.bulk_archive":
+            flag = bool(args["archived"])
+            records = [self.record(ctx, key) for key in args["exp_ids"]]
+            updated_ids = []
+            for idx, rec in enumerate(records, start=1):
+                if progress:
+                    progress(idx - 1, max(len(records), 1), f'正在{"归档" if flag else "取消归档"} {idx}/{len(records)} · {rec["id"]}')
+                meta = ex.load_meta(ex.exp_dir(ctx, rec)) or {}
+                if bool(meta.get("archived")) != flag:
+                    ex.archive(ctx, rec, flag)
+                    self.refresh(ctx, rec)
+                    updated_ids.append(rec["id"])
+            return {"updated": len(updated_ids), "skipped": len(records) - len(updated_ids), "archived": flag, "exp_ids": updated_ids}
         if operation in ("experiments.groups","groups.rename","groups.dissolve"):
             if operation == "experiments.groups":
                 names=grouping.normalize_names(args["groups"])
@@ -1036,6 +1205,81 @@ class WebService:
             write_json(self.exports / f"{export_id}.json", {"path": output.relative_to(ctx.report_dir).as_posix(), "name": output.name})
             return {"id": export_id, "name": output.name, "format": res["format"], "count": res["count"],
                     "url": f"/api/report?id={export_id}", "markdown": res["markdown"]}
+        elif operation == "measurements.save_run":
+            folder = ex.exp_dir(ctx, rec)
+            meta = ex.load_meta(folder) or {}
+            groups = list(meta.get("measurement_groups") or [])
+            group_idx = next((i for i, g in enumerate(groups) if g.get("id") == args["group_id"]), None)
+            if group_idx is None:
+                raise WebError("仪器记录不存在，请刷新后重试", status=404, code="NOT_FOUND")
+            group = dict(groups[group_idx])
+            runs = list(group.get("runs") or [])
+            run_id = args.get("run_id") or uuid.uuid4().hex
+            existing_run = next((r for r in runs if r.get("id") == run_id), None)
+            file_entries = []
+            seen_paths = set()
+            for rel in args.get("existing_paths", []):
+                norm_rel = self.file_path(ctx, rec, rel).relative_to(folder.resolve()).as_posix()
+                if norm_rel not in seen_paths:
+                    seen_paths.add(norm_rel)
+                    file_entries.append({"path": norm_rel, "name": Path(norm_rel).name})
+            uploaded_ids = list(args.get("upload_ids", []))
+            if uploaded_ids:
+                from .importer import portable_name
+                file_tags = dict(meta.get("file_tags") or {})
+                auto_tags = normalize_tags([group.get("name", ""), args["name"].strip()])
+                for upload_id in uploaded_ids:
+                    info, src_path = self.upload_manifest(upload_id, rec["id"])
+                    sub = "03_figures" if file_kind(src_path) == "image" else "01_raw"
+                    dest_dir = folder / sub / "measurements" / run_id[:8]
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    base = portable_name(info.get("name") or src_path.name)
+                    dest = dest_dir / base
+                    stem, suf = Path(base).stem, Path(base).suffix
+                    counter = 2
+                    while dest.exists():
+                        dest = dest_dir / f"{stem}_{counter}{suf}"
+                        counter += 1
+                    tmp = dest.with_name(f".{dest.name}.part")
+                    try:
+                        shutil.copy2(src_path, tmp)
+                        tmp.replace(dest)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                    rel = dest.relative_to(folder).as_posix()
+                    if rel not in seen_paths:
+                        seen_paths.add(rel)
+                        file_entries.append({"path": rel, "name": dest.name})
+                    merged_tags = normalize_tags([*(info.get("tags") or []), *auto_tags])
+                    if merged_tags:
+                        file_tags[rel] = merged_tags
+                meta["file_tags"] = file_tags
+            run_obj = {
+                "id": run_id,
+                "name": args["name"].strip(),
+                "measured_at": args["measured_at"],
+                "operator": (args.get("operator") or "").strip(),
+                "params": args.get("params") or {},
+            }
+            if file_entries:
+                run_obj["files"] = file_entries
+            if existing_run is not None:
+                runs = [run_obj if r.get("id") == run_id else r for r in runs]
+            else:
+                runs.append(run_obj)
+            group["runs"] = runs
+            groups[group_idx] = group
+            meta["measurement_groups"] = normalize_measurements(groups)
+            meta["updated_at"] = now_iso()
+            ex.record_history(
+                ctx, meta, "measurement_save",
+                f'{group.get("name", "")} · {run_obj["name"]}（{len(run_obj["params"])} 项参数，{len(file_entries)} 个结果文件）',
+                ts=meta["updated_at"],
+            )
+            ex.save_meta(folder, meta)
+            ex.log_event(ctx, "measurement_save", rec["id"], f'{group.get("name", "")} · {run_obj["name"]}')
+            for upload_id in uploaded_ids:
+                self.discard_upload(upload_id, rec["id"])
         elif operation == "experiments.scan":
             folder = ex.exp_dir(ctx, rec)
             ex.scan_files(ctx, folder, ex.load_meta(folder), detect_external=True)

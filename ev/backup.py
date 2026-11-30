@@ -149,8 +149,12 @@ def collect_sources(ctx: Ctx, *, base_root: Path | None = None) -> list[tuple[st
     return items
 
 
-def collect_vault_sources(vault_root: Path, workspaces: list[dict] | None = None) -> tuple[list[tuple[str, Path]], dict[str, tuple[int, float, str]], list[dict]]:
-    """收集全库（默认工作空间 + 工作空间目录清单 + 全部子工作空间）的待备份文件与哈希缓存。"""
+def collect_vault_sources(
+    vault_root: Path,
+    workspaces: list[dict] | None = None,
+    workspace_ids: list[str] | None = None,
+) -> tuple[list[tuple[str, Path]], dict[str, tuple[int, float, str]], list[dict], str]:
+    """收集全库或指定工作空间的待备份文件与哈希缓存。"""
     from . import config
     from .workspaces import WorkspaceRegistry, DEFAULT, CATALOG
 
@@ -158,6 +162,17 @@ def collect_vault_sources(vault_root: Path, workspaces: list[dict] | None = None
     if workspaces is None:
         reg = WorkspaceRegistry(vault_root)
         workspaces = reg.list()["items"]
+
+    available_ws = [ws for ws in workspaces if ws.get("available", True)]
+    wanted = set(workspace_ids) if workspace_ids else None
+    if wanted is not None:
+        selected_ws = [ws for ws in available_ws if ws["id"] in wanted]
+        if not selected_ws:
+            raise ValueError("请至少选择一个可用的工作空间进行备份")
+        selection = "all" if len(selected_ws) == len(available_ws) else "custom"
+    else:
+        selected_ws = available_ws
+        selection = "all"
 
     items: list[tuple[str, Path]] = []
     cache: dict[str, tuple[int, float, str]] = {}
@@ -174,9 +189,7 @@ def collect_vault_sources(vault_root: Path, workspaces: list[dict] | None = None
     if catalog.is_file() and not catalog.is_symlink():
         _add(f".expvault/{CATALOG}", catalog)
 
-    for ws in workspaces:
-        if not ws.get("available", True):
-            continue
+    for ws in selected_ws:
         ws_root = Path(ws["root"]).expanduser().resolve()
         if ws["id"] != DEFAULT and vault_root not in ws_root.parents:
             continue
@@ -206,7 +219,7 @@ def collect_vault_sources(vault_root: Path, workspaces: list[dict] | None = None
             if ws_ctx._db is not None:
                 ws_ctx.db.close()
 
-    return items, cache, included
+    return items, cache, included, selection
 
 
 def _write_snapshot(
@@ -221,6 +234,7 @@ def _write_snapshot(
     dry_run: bool = False,
     verbose: bool = False,
     scope: str = "workspace",
+    selection: str = "all",
     workspaces: list[dict] | None = None,
     progress=None,
 ) -> dict:
@@ -314,6 +328,7 @@ def _write_snapshot(
         "user": os.environ.get("USERNAME", ""),
         "root": str(ctx.root),
         "scope": scope,
+        "selection": selection,
         "workspaces": workspaces or [],
         "kind": "full" if not prev else "incremental",
         "parent": prev.get("id") if prev else None,
@@ -346,7 +361,13 @@ def _write_snapshot(
         "objects_new": new_objects,
         "ok": not errors,
     })
-    scope_desc = f"全库({len(workspaces or [])}个工作空间)" if scope == "vault" else "当前工作空间"
+    ws_names = "、".join(w.get("name", "") for w in (workspaces or []) if w.get("name"))
+    if scope == "vault" and selection == "custom":
+        scope_desc = f"自选工作空间({len(workspaces or [])}个：{ws_names})"
+    elif scope == "vault":
+        scope_desc = f"全库({len(workspaces or [])}个工作空间)"
+    else:
+        scope_desc = "当前工作空间"
     from .experiment import log_event
     log_event(ctx, "backup", "", f"{name} -> {snap_id} [{scope_desc}]")
 
@@ -355,6 +376,7 @@ def _write_snapshot(
         "path": str(target_path),
         "snapshot": snap_id,
         "scope": scope,
+        "selection": selection,
         "workspaces": workspaces or [],
         "stats": stats,
         "bytes_skipped": total_bytes - new_bytes,
@@ -398,6 +420,7 @@ def backup_vault(
     target_path: Path,
     *,
     workspaces: list[dict] | None = None,
+    workspace_ids: list[str] | None = None,
     name: str = "",
     rehash: bool = False,
     prune: bool = False,
@@ -405,12 +428,14 @@ def backup_vault(
     verbose: bool = False,
     progress=None,
 ) -> dict:
-    """全库增量快照备份：覆盖默认工作空间、工作空间清单与全部子工作空间。"""
-    sources, cache, included = collect_vault_sources(root_ctx.root, workspaces)
+    """全库或自选工作空间增量快照备份。"""
+    sources, cache, included, selection = collect_vault_sources(
+        root_ctx.root, workspaces, workspace_ids=workspace_ids,
+    )
     return _write_snapshot(
         root_ctx, target_path, sources, cache,
         name=name, rehash=rehash, prune=prune, dry_run=dry_run, verbose=verbose,
-        scope="vault", workspaces=included, progress=progress,
+        scope="vault", selection=selection, workspaces=included, progress=progress,
     )
 
 
