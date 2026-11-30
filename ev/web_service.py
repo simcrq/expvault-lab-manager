@@ -11,10 +11,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 
+from contextlib import ExitStack, contextmanager
 from filelock import FileLock, Timeout
 from jsonschema import Draft202012Validator, FormatChecker
 
-from . import backup, config, experiment as ex, report, steps, references, journal, templates, nas, web_backups, groups as grouping, conditions as proc_conditions
+from . import backup, config, experiment as ex, report, steps, references, journal, templates, nas, nas_sync, web_backups, groups as grouping, conditions as proc_conditions
+from .workspaces import WorkspaceRegistry
 from .file_tags import normalize_tags
 from .importer import ImportItem, file_kind, import_items, set_file_tags
 from .rich_text import search_text
@@ -63,7 +65,20 @@ COND_PAYLOAD = {
 EXPERIMENT = {"exp_id": ID}
 BACKUP_PATH = {"type": "string", "minLength": 1, "maxLength": 4096}
 BACKUP_RESTORE = {"target": SHORT, "directory": BACKUP_PATH, "snapshot": ID, "contains": {**SHORT, "maxLength": 4096},
-                  "destination": BACKUP_PATH}
+                  "workspace_id": SHORT, "destination": BACKUP_PATH}
+BACKUP_RESTORE_INPLACE = {"target": SHORT, "directory": BACKUP_PATH, "snapshot": ID,
+                          "contains": {**SHORT, "maxLength": 4096}, "workspace_id": SHORT,
+                          "mode": {"enum": ["merge", "overwrite"]}, "confirmation": SHORT}
+NAS_SYNC = {
+    "connection_id": SHORT,
+    "nas_root": BACKUP_PATH,
+    "name": SHORT,
+    "initialize": {"type": "boolean"},
+    "direction": {"enum": ["push", "both", "pull"]},
+    "overwrite_policy": {"enum": ["newer", "missing_only", "source"]},
+    "workspace_ids": {"type": "array", "maxItems": 200, "items": SHORT},
+    "exp_ids": {"type": "array", "maxItems": 500, "items": ID},
+}
 REVISION = {"expected_revision": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}
 REFERENCES = {"type":"array", "maxItems":100, "uniqueItems":True,
               "items":obj({"exp_id":ID, "path":{**SHORT, "maxLength":4096, "minLength":1}}, ["exp_id", "path"])}
@@ -76,6 +91,7 @@ SCHEMAS = {
     "experiments.create": obj(FIELDS, ["title"]),
     "experiments.update": obj({**EXPERIMENT, **REVISION, "changes": {**obj({**FIELDS, "results": TEXT, "conclusion": TEXT}), "minProperties": 1}}, ["exp_id", "changes"]),
     "experiments.archive": obj({**EXPERIMENT, **REVISION, "archived": {"type": "boolean"}}, ["exp_id", "archived"]),
+    "experiments.delete": obj({**EXPERIMENT, **REVISION, "confirmation": {"const": "DELETE"}}, ["exp_id", "confirmation"]),
     "experiments.duplicate": obj({**TEMPLATE_OPTIONS,"changes":obj(TEMPLATE_FIELDS)},["exp_id"]),
     "experiments.batch": obj({**TEMPLATE_OPTIONS,"variants":{"type":"array","minItems":1,"maxItems":100,"items":obj(TEMPLATE_FIELDS,["title"]) }},["exp_id","variants"]),
     "experiments.groups": obj({"exp_ids":{"type":"array","minItems":1,"maxItems":200,"uniqueItems":True,"items":ID},"groups":{**grouping.GROUPS_SCHEMA,"minItems":1},"mode":{"enum":["add","remove"]}},["exp_ids","groups","mode"]),
@@ -92,8 +108,10 @@ SCHEMAS = {
     "files.remove": obj({**EXPERIMENT, **REVISION, "paths": PATHS, "confirmation": {"const": "DELETE"}}, ["exp_id", "paths", "confirmation"]),
     "experiments.scan": obj(EXPERIMENT, ["exp_id"]),
     "experiments.verify": obj(EXPERIMENT, ["exp_id"]),
-    "backup.create": obj({"target": {**SHORT, "minLength": 1}}, ["target"]),
+    "backup.create": obj({"target": {**SHORT, "minLength": 1}, "scope": {"enum": ["vault", "workspace"]}}, ["target"]),
     "backup.restore": obj(BACKUP_RESTORE, ["snapshot", "destination"]),
+    "backup.restore_inplace": obj(BACKUP_RESTORE_INPLACE, ["snapshot", "mode"]),
+    "nas.sync": obj(NAS_SYNC, ["direction"]),
     "reports.export": obj({"format": {"enum": ["html", "xlsx"]}}, ["format"]),
     "uploads.discard": obj({**EXPERIMENT, "upload_ids": {**UPLOADS, "minItems": 1}}, ["exp_id", "upload_ids"]),
     "conditions.save": obj({**EXPERIMENT, **REVISION, **COND_PAYLOAD, "upload_ids": UPLOADS, "existing_paths": {**PATHS, "minItems": 0}}, ["exp_id", "name"]),
@@ -329,15 +347,92 @@ class WebService:
                 self.validate("files.remove", {"exp_id": query.get("exp_id", ""), "paths": paths, "confirmation": "DELETE"})
                 rec = self.record(ctx, query["exp_id"])
                 return self.delete_plan(ctx, rec, paths)
+            if name == "delete-experiment-preview":
+                rec = self.record(ctx, query.get("exp_id", ""))
+                folder = ex.exp_dir(ctx, rec)
+                meta = ex.load_meta(folder) or {}
+                files = ctx.db.files_of(rec["id"], include_missing=False)
+                ext_refs = references.external_incoming(ctx, rec["id"])
+                return {
+                    "exp_id": rec["id"],
+                    "title": meta.get("title") or rec.get("title") or rec["id"],
+                    "date": meta.get("date") or rec.get("date") or "",
+                    "device": meta.get("device") or rec.get("device") or "",
+                    "folder": rec["folder"],
+                    "archived": bool(meta.get("archived")),
+                    "file_count": len([f for f in files if f.get("role") != "meta"]),
+                    "total_bytes": sum(int(f.get("size", 0)) for f in files),
+                    "condition_count": len(meta.get("process_conditions") or []),
+                    "step_count": len(meta.get("steps") or []),
+                    "revision": sha256_file(folder / ex.META_NAME),
+                    "external_references": ext_refs,
+                }
             if name == "backups":
-                targets = []
-                for target in ctx.cfg["backup"].get("targets", []):
-                    path = ctx.resolve_target_path(target)
-                    targets.append({"name": target["name"], "path": str(path), "enabled": bool(target.get("enabled", True)),
-                                    "available": backup.path_available(path),
-                                    "has_snapshots": (path / backup.TARGET_MARK).is_file() and (path / backup.SNAP_DIR).is_dir()})
-                return {"targets": targets, "history": ctx.db.backups(limit=100)}
+                with self.vault_context() as vctx:
+                    targets = []
+                    for target in vctx.cfg["backup"].get("targets", []):
+                        path = vctx.resolve_target_path(target)
+                        has_snaps = (path / backup.TARGET_MARK).is_file() and (path / backup.SNAP_DIR).is_dir()
+                        snap_count = len(web_backups.snapshots(path)) if has_snaps else 0
+                        targets.append({
+                            "name": target["name"],
+                            "path": str(path),
+                            "enabled": bool(target.get("enabled", True)),
+                            "available": backup.path_available(path),
+                            "has_snapshots": has_snaps and snap_count > 0,
+                            "snapshot_count": snap_count,
+                        })
+                    history = vctx.db.backups(limit=100)
+                workspaces = WorkspaceRegistry(self.sync_root, read_only=True).list()["items"]
+                return {
+                    "targets": targets,
+                    "history": history,
+                    "vault_root": str(self.sync_root),
+                    "is_subworkspace": self.root != self.sync_root,
+                    "workspaces": [{"id": w["id"], "name": w["name"], "available": w["available"]} for w in workspaces],
+                }
         raise WebError("接口不存在", status=404)
+
+    def vault_context(self):
+        @contextmanager
+        def opened():
+            if self.nas_mode:
+                try:
+                    nas.assert_available(self.sync_root, self.nas_id)
+                except (ValueError, OSError) as exc:
+                    raise WebError(str(exc), status=409, code="NAS_UNAVAILABLE") from None
+            ctx = config.load(self.sync_root)
+            if self.nas_mode:
+                ctx._nas_read_only = self.nas_mode == "viewer"
+            ctx._actor = {"actor": ctx.cfg.get("operator") or "人工", "actor_type": "human", "source": "web"}
+            ctx.con = Console(quiet=True, color=False)
+            try:
+                yield ctx
+            finally:
+                if ctx._db is not None:
+                    ctx.db.close()
+        return opened()
+
+    @contextmanager
+    def lock_all_workspaces(self):
+        """Acquire harness.lock across all available workspaces in deterministic order."""
+        reg = WorkspaceRegistry(self.sync_root, read_only=True)
+        items = reg.list()["items"]
+        lock_paths = []
+        for item in items:
+            if not item.get("available"):
+                continue
+            ws_ctx = config.load(Path(item["root"]))
+            try:
+                ws_ctx.meta_dir.mkdir(parents=True, exist_ok=True)
+                lock_paths.append(str((ws_ctx.meta_dir / "harness.lock").resolve()))
+            finally:
+                if ws_ctx._db is not None:
+                    ws_ctx.db.close()
+        with ExitStack() as stack:
+            for lp in sorted(set(lock_paths)):
+                stack.enter_context(FileLock(lp, timeout=0))
+            yield items
 
     def backup_source(self, values):
         target, directory = values.get("target", ""), values.get("directory", "")
@@ -348,11 +443,16 @@ class WebService:
             if not path.is_absolute():
                 raise WebError("请输入备份目录的绝对路径")
         else:
-            with self.context() as ctx:
-                item = ctx.target_by_name(target)
-                if not item:
-                    raise WebError("备份目标不存在")
-                path = ctx.resolve_target_path(item)
+            with self.vault_context() as vctx:
+                item = vctx.target_by_name(target)
+                if item:
+                    path = vctx.resolve_target_path(item)
+                else:
+                    with self.context() as ctx:
+                        item = ctx.target_by_name(target)
+                        if not item:
+                            raise WebError("备份目标不存在")
+                        path = ctx.resolve_target_path(item)
         return web_backups.target_directory(path)
 
     def backup_snapshots(self, values):
@@ -365,12 +465,16 @@ class WebService:
     def backup_files(self, values):
         target = self.backup_source(values)
         identity = values.get("snapshot", "")
-        _manifest, entries = web_backups.snapshot_files(target, identity, values.get("contains", ""))
+        manifest, entries = web_backups.snapshot_files(target, identity, values.get("contains", ""),
+                                                       workspace_id=values.get("workspace_id", ""))
         offset = self.integer(values.get("offset", 0), 0, 10000000)
         limit = self.integer(values.get("limit", 100), 1, 200)
+        scope = web_backups._manifest_scope(manifest, manifest.get("files", []))
         return {"items": entries[offset:offset+limit], "total": len(entries),
                 "bytes": sum(item["size"] for item in entries), "has_more": offset + limit < len(entries),
-                "suggested_destination": str(self.root.parent / ("恢复-" + identity))}
+                "scope": scope,
+                "workspaces": manifest.get("workspaces") or [],
+                "suggested_destination": str(self.sync_root.parent / ("恢复-" + identity))}
 
     def backup_download(self, values):
         target = self.backup_source(values)
@@ -384,7 +488,56 @@ class WebService:
     def backup_restore_preview(self, values):
         self.validate("backup.restore", values)
         return web_backups.restore_preview(self.backup_source(values), values["snapshot"], values.get("contains", ""),
-                                           values["destination"], self.sync_root)
+                                           values["destination"], self.sync_root,
+                                           workspace_id=values.get("workspace_id", ""))
+
+    def backup_restore_inplace_preview(self, values):
+        self.validate("backup.restore_inplace", values)
+        target = self.backup_source(values)
+        manifest, _entries = web_backups.snapshot_files(target, values["snapshot"], values.get("contains", ""),
+                                                        workspace_id=values.get("workspace_id", ""))
+        scope = web_backups._manifest_scope(manifest, manifest.get("files", []))
+        dest_root = self.sync_root if scope == "vault" else self.root
+        return web_backups.restore_inplace_preview(
+            target, values["snapshot"], values.get("contains", ""),
+            dest_root, values["mode"], workspace_id=values.get("workspace_id", ""),
+        )
+
+    def _resolve_nas_sync_root(self, values):
+        conn_id = (values.get("connection_id") or "").strip()
+        nas_root = (values.get("nas_root") or "").strip()
+        if conn_id:
+            from .nas_libraries import Connections
+            nas_root = Connections().get(conn_id)["root"]
+        if not nas_root:
+            raise WebError("请选择已保存的 NAS 连接，或填写 NAS 挂载目录路径")
+        return nas_root
+
+    def nas_sync_status(self):
+        if self.nas_mode:
+            return {"nas": True, "last": None, "workspaces": []}
+        workspaces = WorkspaceRegistry(self.sync_root, read_only=True).list()["items"]
+        return {
+            "nas": False,
+            "last": nas_sync.last_sync_info(self.sync_root),
+            "vault_root": str(self.sync_root),
+            "workspaces": [{"id": w["id"], "name": w["name"], "available": w["available"]} for w in workspaces],
+        }
+
+    def nas_sync_preview(self, values):
+        if self.nas_mode:
+            raise WebError("当前打开的是 NAS 实验库，请在本机实验库中执行同步到 NAS")
+        self.validate("nas.sync", values)
+        nas_root = self._resolve_nas_sync_root(values)
+        return nas_sync.preview_sync(
+            self.sync_root,
+            nas_root,
+            direction=values["direction"],
+            workspace_ids=values.get("workspace_ids"),
+            exp_ids=values.get("exp_ids"),
+            overwrite_policy=values.get("overwrite_policy", "newer"),
+            initialize=bool(values.get("initialize", False)),
+        )
 
     def restored_backup(self, request_id):
         job = self.job(request_id)
@@ -490,7 +643,9 @@ class WebService:
                     raise WebError("操作编号已用于其他内容，请刷新后重试", status=409, code="CONFLICT")
                 return self.job(request_id)
             job = {"id": request_id, "operation": operation, "digest": digest, "status": "queued", "progress": 0,
-                   "message": "等待执行", "created_at": now_iso(), "can_cancel": operation in ("files.import", "backup.restore"), "exp_id": arguments.get("exp_id", "")}
+                   "message": "等待执行", "created_at": now_iso(),
+                   "can_cancel": operation in ("files.import", "backup.restore", "backup.restore_inplace", "nas.sync"),
+                   "exp_id": arguments.get("exp_id", "")}
             write_json(path, job)
             cancel = threading.Event()
             self.active[request_id] = cancel
@@ -540,12 +695,105 @@ class WebService:
                 try:
                     result = web_backups.restore(self.backup_source(arguments), arguments["snapshot"],
                                                  arguments.get("contains", ""), arguments["destination"],
-                                                 self.sync_root, job_id=job["id"], progress=progress, cancel=cancel)
+                                                 self.sync_root, job_id=job["id"], progress=progress, cancel=cancel,
+                                                 workspace_id=arguments.get("workspace_id", ""))
                 except InterruptedError:
                     job.update(status="cancelled", message="已取消恢复", result={"cancelled": True})
                 else:
                     job.update(status="succeeded", message=f'已恢复 {result["files"]} 个文件',
                                result={**result, "job_id": job["id"]})
+            elif op == "backup.restore_inplace":
+                mode = arguments["mode"]
+                if mode == "overwrite" and arguments.get("confirmation") != "RESTORE":
+                    raise WebError("覆盖恢复需要输入大写 RESTORE 确认")
+                target_dir = self.backup_source(arguments)
+                manifest, _entries = web_backups.snapshot_files(
+                    target_dir, arguments["snapshot"], arguments.get("contains", ""),
+                    workspace_id=arguments.get("workspace_id", ""),
+                )
+                scope = web_backups._manifest_scope(manifest, manifest.get("files", []))
+                dest_root = self.sync_root if scope == "vault" else self.root
+                with self.vault_context() as vctx:
+                    actor = dict(vctx._actor)
+                try:
+                    with self.lock_all_workspaces():
+                        result = web_backups.restore_inplace(
+                            target_dir, arguments["snapshot"], arguments.get("contains", ""),
+                            dest_root, mode, workspace_id=arguments.get("workspace_id", ""),
+                            progress=progress, cancel=cancel, actor=actor,
+                        )
+                except InterruptedError:
+                    job.update(status="cancelled", message="已取消恢复", result={"cancelled": True})
+                else:
+                    job.update(
+                        status="succeeded",
+                        message=f'恢复完成：新增 {result["created"]}，覆盖 {result["overwritten"]}，跳过 {result["skipped"]}',
+                        result={**result, "job_id": job["id"]},
+                    )
+            elif op == "backup.create":
+                scope = arguments.get("scope", "vault")
+                with self.vault_context() as vctx:
+                    target = vctx.target_by_name(arguments["target"])
+                    if not target or not target.get("enabled", True):
+                        raise WebError("备份目标不存在或未启用")
+                    destination = vctx.resolve_target_path(target)
+                    if not backup.path_available(destination):
+                        raise WebError("备份目标未连接")
+                    destination.mkdir(parents=True, exist_ok=True)
+                    if scope == "vault":
+                        with self.lock_all_workspaces() as ws_items:
+                            for ws in ws_items:
+                                if ws.get("available"):
+                                    wctx = config.load(Path(ws["root"]))
+                                    try:
+                                        if inside(destination, wctx.data_dir):
+                                            raise WebError("备份目标不能位于实验数据目录中")
+                                    finally:
+                                        if wctx._db is not None:
+                                            wctx.db.close()
+                            with FileLock(str(destination / ".expvault-harness.lock"), timeout=0):
+                                result = backup.backup_vault(
+                                    vctx, destination, workspaces=ws_items,
+                                    name=target["name"], prune=False, progress=progress,
+                                )
+                    else:
+                        with self.context() as ctx, FileLock(str(ctx.meta_dir / "harness.lock"), timeout=0):
+                            if inside(destination, ctx.data_dir):
+                                raise WebError("备份目标不能位于实验数据目录中")
+                            with FileLock(str(destination / ".expvault-harness.lock"), timeout=0):
+                                result = backup.backup(ctx, destination, name=target["name"], prune=False, progress=progress)
+                if result["stats"]["errors"]:
+                    raise WebError("部分文件备份失败，请检查结果", data=result)
+                scope_text = f'全库（{len(result.get("workspaces") or [])} 个工作空间）' if scope == "vault" else "当前工作空间"
+                job.update(status="succeeded", result=result, message=f'{scope_text}备份完成 · {result["stats"]["files"]} 个文件')
+            elif op == "nas.sync":
+                if self.nas_mode:
+                    raise WebError("当前打开的是 NAS 实验库，请在本机实验库中执行同步到 NAS")
+                nas_root = self._resolve_nas_sync_root(arguments)
+                with self.vault_context() as vctx:
+                    actor = dict(vctx._actor)
+                try:
+                    result = nas_sync.run_sync(
+                        self.sync_root,
+                        nas_root,
+                        direction=arguments["direction"],
+                        workspace_ids=arguments.get("workspace_ids"),
+                        exp_ids=arguments.get("exp_ids"),
+                        overwrite_policy=arguments.get("overwrite_policy", "newer"),
+                        initialize=bool(arguments.get("initialize", False)),
+                        name=arguments.get("name", ""),
+                        progress=progress,
+                        cancel=cancel,
+                        actor=actor,
+                    )
+                except InterruptedError:
+                    job.update(status="cancelled", message="已取消 NAS 同步", result={"cancelled": True})
+                else:
+                    job.update(
+                        status="succeeded",
+                        message=f'NAS 同步完成：推送 {result["experiments_pushed"]} 个实验/{result["files_copied_nas"]} 文件，拉取 {result["experiments_pulled"]} 个实验/{result["files_copied_local"]} 文件',
+                        result=result,
+                    )
             elif op == "files.import":
                 items = []
                 for upload_id in arguments["upload_ids"]:
@@ -568,7 +816,7 @@ class WebService:
                     result = self.execute(ctx, op, arguments, progress=progress) if op in ("experiments.batch","experiments.groups","groups.rename","groups.dissolve") else self.execute(ctx, op, arguments)
                 message=f'已更新 {result["updated"]} 个实验的分组' if op in ("experiments.groups","groups.rename","groups.dissolve") else "操作已完成"
                 job.update(status="succeeded", result=result, message=message)
-            if op != "backup.restore" and self.nas_mode == "writer" and job.get("status") in ("succeeded", "partial", "cancelled"):
+            if op not in ("backup.restore", "backup.restore_inplace", "nas.sync") and self.nas_mode == "writer" and job.get("status") in ("succeeded", "partial", "cancelled"):
                 from . import nas
                 with self.context() as ctx:
                     nas.publish_checksums(ctx)
@@ -696,6 +944,13 @@ class WebService:
             ex.update(ctx, rec, args["changes"])
         elif operation == "experiments.archive":
             ex.archive(ctx, rec, args["archived"])
+        elif operation == "experiments.delete":
+            for item in self.uploads(rec["id"]):
+                try:
+                    self.discard_upload(item["id"], rec["id"])
+                except WebError:
+                    pass
+            return ex.delete_experiment(ctx, rec)
         elif operation == "notes.add":
             ex.append_note(ctx, rec, args["text"], args.get("author", ""), references=args.get("references"))
         elif operation == "notes.references":

@@ -54,6 +54,7 @@
 !/ev/nas.py
 !/ev/nas_cli.py
 !/ev/nas_libraries.py
+!/ev/nas_sync.py
 !/ev/network.py
 !/ev/phone_import.py
 !/ev/references.py
@@ -75,6 +76,14 @@
 !/ev/util.py
 !/ev/web.py
 !/ev/web_backups.py
+!/ev/web_assets/app-backups.js
+!/ev/web_assets/app-conditions.js
+!/ev/web_assets/app-core.js
+!/ev/web_assets/app-experiments.js
+!/ev/web_assets/app-files-jobs.js
+!/ev/web_assets/app-steps-templates.js
+!/ev/web_assets/app-sync.js
+!/ev/web_assets/app-workspaces-nas.js
 !/ev/web_assets/app.js
 !/ev/web_assets/favicon.svg
 !/ev/web_assets/index.html

@@ -1108,18 +1108,76 @@ def archive(ctx: Ctx, rec: dict, flag: bool = True) -> None:
     log_event(ctx, "archive" if flag else "unarchive", rec["id"], "")
 
 
+def delete_experiment(ctx: Ctx, rec: dict) -> dict:
+    """永久删除实验目录及其索引记录，并记录带操作方的删除事件。"""
+    from .nas import is_nas, require_writer
+    require_writer(ctx)
+    folder = exp_dir(ctx, rec)
+    resolved_folder = folder.resolve()
+    resolved_data = ctx.data_dir.resolve()
+    if folder.is_symlink() or resolved_folder == resolved_data or resolved_data not in resolved_folder.parents:
+        raise ValueError("实验目录路径无效或越界，无法删除")
+    meta = load_meta(folder) or {}
+    exp_id = rec["id"]
+    if meta and meta.get("id") and meta.get("id") != exp_id:
+        raise ValueError("实验元数据编号不匹配，已中止删除")
+    title = meta.get("title") or rec.get("title") or exp_id
+    files = ctx.db.files_of(exp_id, include_missing=False)
+    file_count = len([f for f in files if f.get("role") != "meta"])
+    total_bytes = sum(int(f.get("size", 0)) for f in files)
+    cond_count = len(meta.get("process_conditions") or [])
+    step_count = len(meta.get("steps") or [])
+
+    if folder.exists():
+        shutil.rmtree(folder)
+        # Clean up empty parent date/year folders strictly inside data_dir
+        parent = folder.parent
+        while parent != ctx.data_dir and resolved_data in parent.resolve().parents:
+            try:
+                if any(parent.iterdir()):
+                    break
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+
+    if is_nas(ctx):
+        summary = ctx.root / ".expvault" / "nas-checksums" / f"{exp_id}.json"
+        try:
+            summary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    ctx.db.delete_experiment(exp_id)
+    log_event(ctx, "delete", exp_id, f"永久删除实验 {exp_id} · {title}（{file_count} 个文件，{cond_count} 组工艺条件）")
+    return {
+        "id": exp_id,
+        "title": title,
+        "folder": rec.get("folder", ""),
+        "files": file_count,
+        "bytes": total_bytes,
+        "conditions": cond_count,
+        "steps": step_count,
+    }
+
+
 def rebuild_index(ctx: Ctx) -> dict:
     """从磁盘上的 meta.json 完全重建索引；数据库丢了也不怕。"""
     metas = find_meta_files(ctx)
     n = 0
+    found_ids: set[str] = set()
     for mp in metas:
         folder = mp.parent
         meta = load_meta(folder) or {}
         if not meta.get("id"):
             continue
+        found_ids.add(meta["id"])
         meta["folder"] = rel_posix(folder, ctx.root)
         ctx.db.upsert_experiment(meta)
         n += 1
+    for old in ctx.db.all_experiments():
+        if old["id"] not in found_ids:
+            ctx.db.delete_experiment(old["id"])
     for mp in metas:
         folder = mp.parent
         meta = load_meta(folder) or {}

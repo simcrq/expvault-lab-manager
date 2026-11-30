@@ -237,9 +237,21 @@ class WebServer:
             def get(self):
                 self.boundary()
                 url = urlsplit(self.path)
-                assets = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-                          "/theme.js": ("theme.js", "text/javascript; charset=utf-8"),
-                          "/styles.css": ("styles.css", "text/css; charset=utf-8"), "/favicon.svg": ("favicon.svg", "image/svg+xml")}
+                assets = {
+                    "/": ("index.html", "text/html; charset=utf-8"),
+                    "/app-core.js": ("app-core.js", "text/javascript; charset=utf-8"),
+                    "/app-workspaces-nas.js": ("app-workspaces-nas.js", "text/javascript; charset=utf-8"),
+                    "/app-sync.js": ("app-sync.js", "text/javascript; charset=utf-8"),
+                    "/app-backups.js": ("app-backups.js", "text/javascript; charset=utf-8"),
+                    "/app-conditions.js": ("app-conditions.js", "text/javascript; charset=utf-8"),
+                    "/app-experiments.js": ("app-experiments.js", "text/javascript; charset=utf-8"),
+                    "/app-steps-templates.js": ("app-steps-templates.js", "text/javascript; charset=utf-8"),
+                    "/app-files-jobs.js": ("app-files-jobs.js", "text/javascript; charset=utf-8"),
+                    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                    "/theme.js": ("theme.js", "text/javascript; charset=utf-8"),
+                    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+                    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+                }
                 if url.path in assets:
                     name, mime = assets[url.path]
                     body = (ASSETS / name).read_bytes()
@@ -257,6 +269,10 @@ class WebServer:
                     if not self.local_controls():
                         raise WebError("请在本机浏览器管理 NAS 连接", status=403)
                     self.respond(200, self.workspace_action(owner.libraries.list))
+                elif url.path == "/api/nas/sync/status":
+                    if not self.local_controls():
+                        raise WebError("请在本机浏览器管理 NAS 同步", status=403)
+                    self.respond(200, self.workspace_action(owner.service.nas_sync_status))
                 elif url.path == "/api/file":
                     with owner.service.context() as ctx:
                         rec = owner.service.record(ctx, query.get("exp_id", ""))
@@ -367,6 +383,10 @@ class WebServer:
                     if not set(value) <= {"root", "mode", "name", "initialize", "connection_id"}:
                         raise WebError("NAS 连接字段无效")
                     self.respond(200, self.workspace_action(lambda: owner.libraries.open(**value)))
+                elif url.path == "/api/nas/sync/preview":
+                    if not self.local_controls():
+                        raise WebError("请在本机浏览器同步到 NAS", status=403)
+                    self.respond(200, self.workspace_action(lambda: owner.service.nas_sync_preview(value)))
                 elif url.path == "/api/nas/refresh":
                     if value:
                         raise WebError("NAS 刷新不接受其他字段")
@@ -376,10 +396,12 @@ class WebServer:
                     session["local_controls"] = self.local_controls()
                     session["workspace"] = self.workspace_action(lambda: owner.hub.registry.get(owner.workspace_id))
                     self.respond(200, session, cookie=True)
-                elif url.path in ("/api/backup/preview", "/api/backup/open"):
+                elif url.path in ("/api/backup/preview", "/api/backup/restore-preview", "/api/backup/open"):
                     if not self.local_controls():
                         raise WebError("请在本机浏览器恢复或打开备份", status=403)
-                    if url.path.endswith("/preview"):
+                    if url.path.endswith("/restore-preview"):
+                        result = self.workspace_action(lambda: owner.service.backup_restore_inplace_preview(value))
+                    elif url.path.endswith("/preview"):
                         result = self.workspace_action(lambda: owner.service.backup_restore_preview(value))
                     else:
                         if set(value) != {"id"} or not isinstance(value["id"], str):
@@ -438,8 +460,8 @@ class WebServer:
                 elif url.path == "/api/actions":
                     if set(value) != {"request_id", "operation", "arguments"}:
                         raise WebError("请求字段无效")
-                    if value["operation"] == "backup.restore" and not self.local_controls():
-                        raise WebError("请在本机浏览器恢复备份", status=403)
+                    if value["operation"] in ("backup.restore", "backup.restore_inplace", "nas.sync") and not self.local_controls():
+                        raise WebError("请在本机浏览器执行备份恢复或 NAS 同步", status=403)
                     self.respond(202, owner.service.submit(value["request_id"], value["operation"], value["arguments"]))
                 elif url.path.startswith("/api/jobs/") and url.path.endswith("/cancel"):
                     self.respond(200, owner.service.cancel(url.path[10:-7]))

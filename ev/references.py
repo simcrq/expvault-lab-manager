@@ -102,6 +102,32 @@ def incoming(ctx, exp_id):
     return paths
 
 
+def external_incoming(ctx, exp_id):
+    """Return references from OTHER experiments pointing to files inside exp_id."""
+    from . import experiment as ex
+    refs = []
+    seen = set()
+    for info in ex.find_meta_files(ctx):
+        if ctx.data_dir.resolve() not in info.resolve().parents:
+            continue
+        meta = ex.load_meta(info.parent) or {}
+        src_id = meta.get("id", "")
+        if not src_id or src_id == exp_id:
+            continue
+        for record in [*meta.get("steps", []), *meta.get("journal_entries", [])]:
+            for item in record.get("references", []):
+                if item.get("exp_id") == exp_id:
+                    key = (src_id, item.get("path", ""))
+                    if key not in seen:
+                        seen.add(key)
+                        refs.append({
+                            "exp_id": src_id,
+                            "title": meta.get("title") or src_id,
+                            "path": item.get("path", ""),
+                        })
+    return refs
+
+
 def relative_url(item):
     relative = item.get("relative_path", "")
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or PureWindowsPath(relative).drive or "\\" in relative:

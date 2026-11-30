@@ -123,40 +123,106 @@ def get_snapshot(target: Path, snap_id: str) -> dict:
 # --------------------------------------------------------------------------
 # 收集待备份文件
 # --------------------------------------------------------------------------
-def collect_sources(ctx: Ctx) -> list[tuple[str, Path]]:
-    """返回 [(相对库根的 posix 路径, 绝对路径)]。"""
+def collect_sources(ctx: Ctx, *, base_root: Path | None = None) -> list[tuple[str, Path]]:
+    """返回 [(相对 base_root/库根的 posix 路径, 绝对路径)]。"""
+    rel_base = Path(base_root).resolve() if base_root is not None else ctx.root
     items: list[tuple[str, Path]] = []
     cfg = ctx.root / "config.json"
-    if cfg.exists():
-        items.append(("config.json", cfg))
+    if cfg.is_file() and not cfg.is_symlink():
+        items.append((rel_posix(cfg, rel_base), cfg))
     problems = ctx.root / "问题记录.jsonl"
-    if problems.exists():
-        items.append(("问题记录.jsonl", problems))
+    if problems.is_file() and not problems.is_symlink():
+        items.append((rel_posix(problems, rel_base), problems))
+    ws_marker = ctx.root / ".expvault" / "workspace.json"
+    if base_root is not None and ctx.root.resolve() != rel_base and ws_marker.is_file() and not ws_marker.is_symlink():
+        items.append((rel_posix(ws_marker, rel_base), ws_marker))
 
     data = ctx.data_dir
     if data.exists():
         for dirpath, dirnames, filenames in os.walk(data):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()]
             for fn in filenames:
                 p = Path(dirpath) / fn
-                if fn.startswith("~$") or fn in ("Thumbs.db", "desktop.ini"):
+                if fn.startswith("~$") or fn in ("Thumbs.db", "desktop.ini", ".DS_Store") or p.is_symlink():
                     continue
-                items.append((rel_posix(p, ctx.root), p))
+                items.append((rel_posix(p, rel_base), p))
     return items
 
 
-# --------------------------------------------------------------------------
-# 备份
-# --------------------------------------------------------------------------
-def backup(
+def collect_vault_sources(vault_root: Path, workspaces: list[dict] | None = None) -> tuple[list[tuple[str, Path]], dict[str, tuple[int, float, str]], list[dict]]:
+    """收集全库（默认工作空间 + 工作空间目录清单 + 全部子工作空间）的待备份文件与哈希缓存。"""
+    from . import config
+    from .workspaces import WorkspaceRegistry, DEFAULT, CATALOG
+
+    vault_root = Path(vault_root).expanduser().resolve()
+    if workspaces is None:
+        reg = WorkspaceRegistry(vault_root)
+        workspaces = reg.list()["items"]
+
+    items: list[tuple[str, Path]] = []
+    cache: dict[str, tuple[int, float, str]] = {}
+    included: list[dict] = []
+    seen_rel: set[str] = set()
+
+    def _add(rel: str, abspath: Path):
+        key = posix(rel)
+        if key not in seen_rel:
+            seen_rel.add(key)
+            items.append((key, abspath))
+
+    catalog = vault_root / ".expvault" / CATALOG
+    if catalog.is_file() and not catalog.is_symlink():
+        _add(f".expvault/{CATALOG}", catalog)
+
+    for ws in workspaces:
+        if not ws.get("available", True):
+            continue
+        ws_root = Path(ws["root"]).expanduser().resolve()
+        if ws["id"] != DEFAULT and vault_root not in ws_root.parents:
+            continue
+        ws_ctx = config.load(ws_root)
+        try:
+            for rel, abspath in collect_sources(ws_ctx, base_root=vault_root):
+                _add(rel, abspath)
+            try:
+                for rec in ws_ctx.db.all_experiments():
+                    for f in ws_ctx.db.files_of(rec["id"], include_missing=False):
+                        if f["sha256"]:
+                            fp = ws_root / rec["folder"] / f["relpath"]
+                            try:
+                                rel_key = rel_posix(fp, vault_root)
+                            except ValueError:
+                                continue
+                            cache[posix(rel_key)] = (int(f["size"]), float(f["mtime"]), f["sha256"])
+            except Exception:
+                pass
+            included.append({
+                "id": ws["id"],
+                "name": ws.get("name") or ("默认工作空间" if ws["id"] == DEFAULT else ws["id"]),
+                "project": ws.get("project", ""),
+                "created_at": ws.get("created_at", ""),
+            })
+        finally:
+            if ws_ctx._db is not None:
+                ws_ctx.db.close()
+
+    return items, cache, included
+
+
+def _write_snapshot(
     ctx: Ctx,
     target_path: Path,
+    sources: list[tuple[str, Path]],
+    cache: dict[str, tuple[int, float, str]],
     *,
     name: str = "",
     rehash: bool = False,
     prune: bool = False,
     dry_run: bool = False,
     verbose: bool = False,
+    scope: str = "workspace",
+    workspaces: list[dict] | None = None,
+    progress=None,
 ) -> dict:
     target_path = Path(target_path)
     info = open_target(ctx, target_path, name=name)
@@ -166,24 +232,16 @@ def backup(
     snapshots = list_snapshots(target_path)
     prev = snapshots[0] if snapshots else None
 
-    sources = collect_sources(ctx)
-
-    # 库内「相对库根的路径」-> (size, mtime, sha256)，用于跳过重复哈希
-    cache: dict[str, tuple[int, float, str]] = {}
-    for rec in ctx.db.all_experiments():
-        for f in ctx.db.files_of(rec["id"], include_missing=False):
-            if f["sha256"]:
-                cache[posix(f"{rec['folder']}/{f['relpath']}")] = (
-                    int(f["size"]), float(f["mtime"]), f["sha256"]
-                )
-
     files_meta = []
     new_objects = 0
     new_bytes = 0
     total_bytes = 0
     errors = []
+    total_files = len(sources)
 
-    for rel, abspath in sources:
+    for idx, (rel, abspath) in enumerate(sources, start=1):
+        if progress and (idx == 1 or idx == total_files or idx % 20 == 0):
+            progress(idx - 1, max(total_files, 1), f"正在备份 {idx}/{total_files} · {rel}")
         try:
             st = abspath.stat()
         except OSError as e:
@@ -236,6 +294,7 @@ def backup(
         stats["dry_run"] = True
         return {
             "target": name, "path": str(target_path), "snapshot": "(dry-run)",
+            "scope": scope, "workspaces": workspaces or [],
             "stats": stats, "bytes_skipped": total_bytes - new_bytes,
         }
 
@@ -254,6 +313,8 @@ def backup(
         "host": socket.gethostname(),
         "user": os.environ.get("USERNAME", ""),
         "root": str(ctx.root),
+        "scope": scope,
+        "workspaces": workspaces or [],
         "kind": "full" if not prev else "incremental",
         "parent": prev.get("id") if prev else None,
         "stats": {
@@ -268,6 +329,8 @@ def backup(
     write_json(target_path / LATEST, {
         "snapshot": snap_id,
         "created_at": manifest["created_at"],
+        "scope": scope,
+        "workspaces": len(workspaces or []),
         "files": len(files_meta),
         "bytes": total_bytes,
     })
@@ -283,18 +346,72 @@ def backup(
         "objects_new": new_objects,
         "ok": not errors,
     })
-    ctx.db.log("backup", "", f"{name} -> {snap_id}")
+    scope_desc = f"全库({len(workspaces or [])}个工作空间)" if scope == "vault" else "当前工作空间"
+    from .experiment import log_event
+    log_event(ctx, "backup", "", f"{name} -> {snap_id} [{scope_desc}]")
 
     result = {
         "target": name,
         "path": str(target_path),
         "snapshot": snap_id,
+        "scope": scope,
+        "workspaces": workspaces or [],
         "stats": stats,
         "bytes_skipped": total_bytes - new_bytes,
     }
     if prune:
         result["prune"] = prune_target(ctx, target_path)
     return result
+
+
+# --------------------------------------------------------------------------
+# 备份
+# --------------------------------------------------------------------------
+def backup(
+    ctx: Ctx,
+    target_path: Path,
+    *,
+    name: str = "",
+    rehash: bool = False,
+    prune: bool = False,
+    dry_run: bool = False,
+    verbose: bool = False,
+    progress=None,
+) -> dict:
+    sources = collect_sources(ctx)
+    cache: dict[str, tuple[int, float, str]] = {}
+    for rec in ctx.db.all_experiments():
+        for f in ctx.db.files_of(rec["id"], include_missing=False):
+            if f["sha256"]:
+                cache[posix(f"{rec['folder']}/{f['relpath']}")] = (
+                    int(f["size"]), float(f["mtime"]), f["sha256"]
+                )
+    return _write_snapshot(
+        ctx, target_path, sources, cache,
+        name=name, rehash=rehash, prune=prune, dry_run=dry_run, verbose=verbose,
+        scope="workspace", workspaces=[], progress=progress,
+    )
+
+
+def backup_vault(
+    root_ctx: Ctx,
+    target_path: Path,
+    *,
+    workspaces: list[dict] | None = None,
+    name: str = "",
+    rehash: bool = False,
+    prune: bool = False,
+    dry_run: bool = False,
+    verbose: bool = False,
+    progress=None,
+) -> dict:
+    """全库增量快照备份：覆盖默认工作空间、工作空间清单与全部子工作空间。"""
+    sources, cache, included = collect_vault_sources(root_ctx.root, workspaces)
+    return _write_snapshot(
+        root_ctx, target_path, sources, cache,
+        name=name, rehash=rehash, prune=prune, dry_run=dry_run, verbose=verbose,
+        scope="vault", workspaces=included, progress=progress,
+    )
 
 
 # --------------------------------------------------------------------------

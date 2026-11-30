@@ -5307,3 +5307,105 @@ sup {
   font-size: 10.5px;
   padding: 1px 7px;
 }
+
+/* Full-Vault Backups, Restore Wizard, Experiment Deletion & Local-NAS Sync */
+.backup-scope-alert {
+  align-items: flex-start;
+  margin-bottom: 18px;
+}
+.backup-scope-alert .field-hint {
+  margin-top: 6px;
+}
+.backup-ws-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.backup-ws-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+.restore-mode-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+  margin-top: 4px;
+}
+.restore-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: pointer;
+}
+.restore-mode-card:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.restore-mode-card.danger-option:has(input:checked) {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+.restore-mode-card strong {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 3px;
+}
+.restore-mode-card small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.alert.danger-alert {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-color: var(--danger);
+}
+.alert.danger-alert p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink);
+}
+.delete-exp-summary {
+  margin: 16px 0;
+}
+.icon-button.danger:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+.nas-sync-card {
+  margin-bottom: 18px;
+}
+.nas-ws-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.nas-ws-checklist {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 8px 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  max-height: 220px;
+  overflow: auto;
+}
