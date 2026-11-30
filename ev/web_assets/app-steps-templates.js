@@ -711,7 +711,17 @@ async function openExperimentEditor(edit = false) {
 }
 function referencesHTML(items = []) {
   if (!items.length) return "";
-  return `<div class="record-references" aria-label="引用资料">${items.map((item) => `<div class="record-reference ${item.missing ? "missing" : ""}"><span class="type-icon">${kindIcon(item.path)}</span><div class="reference-description"><strong>${e(item.name || item.path)}</strong><small>来源：${scientificHTML(item.experiment_title || item.exp_id)} · ${e(item.exp_id)}</small><small>${e(item.path)}</small><div class="tag-line">${tagHTML(item.current_tags || item.tags)}</div>${item.missing ? '<span class="reference-warning">原文件缺失或不可访问，请核对来源实验。</span>' : item.changed ? '<span class="reference-warning">原文件已更新，请核对当前版本与引用时记录的摘要。</span>' : item.checksum_unknown ? '<span class="reference-warning">此终端尚无文件校验基线，可在编辑主机扫描来源实验后再核对。</span>' : ""}</div><div class="reference-actions">${item.missing ? "" : `<button class="text-button" type="button" data-action="preview-reference" data-exp="${e(item.exp_id)}" data-path="${e(item.path)}">查看</button><a href="${e(fileURL(item.path, true, item.exp_id))}" download>下载</a>`}</div></div>`).join("")}</div>`;
+  return `<div class="record-references" aria-label="引用资料">${items
+    .map((item) => {
+      const isImg = kind(item.path) === "图片" && !item.missing;
+      const displayName =
+        item.name || item.path.split("/").pop() || item.path;
+      const leading = isImg
+        ? `<button type="button" class="reference-thumb" data-action="preview-reference" data-exp="${e(item.exp_id)}" data-path="${e(item.path)}" title="点击放大查看 ${e(displayName)}"><img src="${e(fileURL(item.path, false, item.exp_id))}" alt="${e(displayName)}" loading="lazy"></button>`
+        : `<span class="type-icon">${kindIcon(item.path)}</span>`;
+      return `<div class="record-reference${isImg ? " has-thumb" : ""}${item.missing ? " missing" : ""}">${leading}<div class="reference-description"><strong class="reference-name" title="${e(displayName)}">${e(displayName)}</strong><small class="reference-source" title="${e((item.experiment_title || item.exp_id) + " · " + item.exp_id)}">来源：${scientificHTML(item.experiment_title || item.exp_id)} · ${e(item.exp_id)}</small><small class="reference-path" title="${e(item.path)}">${e(item.path)}</small><div class="tag-line">${tagHTML(item.current_tags || item.tags)}</div>${item.missing ? '<span class="reference-warning">原文件缺失或不可访问，请核对来源实验。</span>' : item.changed ? '<span class="reference-warning">原文件已更新，请核对当前版本与引用时记录的摘要。</span>' : item.checksum_unknown ? '<span class="reference-warning">此终端尚无文件校验基线，可在编辑主机扫描来源实验后再核对。</span>' : ""}</div><div class="reference-actions">${item.missing ? "" : `<button class="text-button" type="button" data-action="preview-reference" data-exp="${e(item.exp_id)}" data-path="${e(item.path)}">查看</button><a href="${e(fileURL(item.path, true, item.exp_id))}" download>下载</a>`}</div></div>`;
+    })
+    .join("")}</div>`;
 }
 function journalHTML(meta) {
   if (!meta.journal_blocks?.length)
@@ -763,7 +773,11 @@ function mountReferencePicker(owner, initial = []) {
     if (!context.active) return;
     const items = [...context.selected.values()];
     $("reference-selected").innerHTML =
-      `<strong>已引用 ${items.length} / 100 个文件</strong>${items.length ? items.map((item, index) => `<div class="selected-reference"><div><span>${e(item.name || item.path)}</span><small>${scientificHTML(item.experiment_title || item.exp_id)} · ${e(item.exp_id)}${item.missing ? " · 文件缺失" : ""}</small></div><button class="text-button" type="button" data-remove-reference="${index}" aria-label="移除引用 ${e(item.name || item.path)}">移除</button></div>`).join("") : '<p class="field-hint">勾选下方文件添加引用；不会复制或移动原文件。</p>'}`;
+      `<strong>已引用 ${items.length} / 100 个文件</strong>${items.length ? items.map((item, index) => {
+        const displayName = item.name || item.path.split("/").pop() || item.path;
+        const isImg = kind(item.path) === "图片" && !item.missing;
+        return `<div class="selected-reference">${isImg ? `<img class="reference-picker-thumb" src="${e(fileURL(item.path, false, item.exp_id))}" alt="" loading="lazy">` : ""}<div><span class="selected-reference-name" title="${e(displayName)}">${e(displayName)}</span><small title="${e(item.path)}">${scientificHTML(item.experiment_title || item.exp_id)} · ${e(item.exp_id)}${item.missing ? " · 文件缺失" : ""}</small></div><button class="text-button" type="button" data-remove-reference="${index}" aria-label="移除引用 ${e(displayName)}">移除</button></div>`;
+      }).join("") : '<p class="field-hint">勾选下方文件添加引用；不会复制或移动原文件。</p>'}`;
     $("reference-selected")
       .querySelectorAll("[data-remove-reference]")
       .forEach((button) =>
@@ -808,7 +822,9 @@ function mountReferencePicker(owner, initial = []) {
         data.items
           .map((file, index) => {
             const identity = JSON.stringify([source, file.relpath]);
-            return `<div class="reference-library-row"><label><input type="checkbox" data-reference-index="${index}" data-reference-key="${e(identity)}" ${context.selected.has(identity) ? "checked" : ""} ${file.missing ? "disabled" : ""}><span><strong>${e(file.relpath.split("/").pop())}</strong><small>${e(file.relpath)} · ${size(file.size)}${file.missing ? " · 文件缺失" : ""}</small><span class="tag-line">${tagHTML(file.tags)}</span></span></label>${file.missing ? "" : `<a class="text-button" target="_blank" rel="noopener noreferrer" href="${e(fileURL(file.relpath, false, source))}">打开原文件 ↗</a>`}</div>`;
+            const baseName = file.relpath.split("/").pop() || file.relpath;
+            const isImg = kind(file.relpath) === "图片" && !file.missing;
+            return `<div class="reference-library-row"><label><input type="checkbox" data-reference-index="${index}" data-reference-key="${e(identity)}" ${context.selected.has(identity) ? "checked" : ""} ${file.missing ? "disabled" : ""}>${isImg ? `<img class="reference-picker-thumb" src="${e(fileURL(file.relpath, false, source))}" alt="" loading="lazy">` : ""}<span><strong title="${e(baseName)}">${e(baseName)}</strong><small title="${e(file.relpath)}">${e(file.relpath)} · ${size(file.size)}${file.missing ? " · 文件缺失" : ""}</small><span class="tag-line">${tagHTML(file.tags)}</span></span></label>${file.missing ? "" : `<a class="text-button" target="_blank" rel="noopener noreferrer" href="${e(fileURL(file.relpath, false, source))}">打开原文件 ↗</a>`}</div>`;
           })
           .join("") ||
         '<p class="field-hint">没有匹配的资料，请调整实验或筛选条件；新资料可先导入文件库。</p>';

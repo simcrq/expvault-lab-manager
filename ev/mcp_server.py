@@ -36,7 +36,7 @@ from .ui import Console
 from .util import sha256_file
 
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "expvault-mcp", "version": "1.9.9"}
+SERVER_INFO = {"name": "expvault-mcp", "version": "1.9.10"}
 
 
 def _inside(path: Path, parent: Path) -> bool:

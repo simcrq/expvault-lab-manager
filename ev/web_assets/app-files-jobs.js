@@ -96,6 +96,15 @@ async function previewFile(path, expId = state.expId, reference = null) {
   });
 }
 
+function splitFileName(relative) {
+  const base = String(relative || "").split("/").pop() || "";
+  const dot = base.lastIndexOf(".");
+  if (dot > 0 && dot < base.length - 1) {
+    return { stem: base.slice(0, dot), ext: base.slice(dot) };
+  }
+  return { stem: base, ext: "" };
+}
+
 async function openImport(showPhone = false) {
   if (!state.expId) {
     navigate("files");
@@ -103,16 +112,22 @@ async function openImport(showPhone = false) {
   }
   const expId = state.expId;
   const uploads = await api("uploads?" + query({ exp_id: expId }));
-  state.queue = uploads.items.map((item) => ({
-    key: uuid(),
-    uploadedId: item.id,
-    relative: item.relative,
-    name: item.name,
-    size: item.size,
-    tagsText: (item.tags || []).join(", "),
-    checked: true,
-    state: "已传到电脑 · 等待导入",
-  }));
+  state.queue = uploads.items.map((item) => {
+    const parts = splitFileName(item.relative);
+    return {
+      key: uuid(),
+      uploadedId: item.id,
+      relative: item.relative,
+      name: item.name,
+      origStem: parts.stem,
+      renameStem: parts.stem,
+      ext: parts.ext,
+      size: item.size,
+      tagsText: (item.tags || []).join(", "),
+      checked: true,
+      state: "已传到电脑 · 等待导入",
+    };
+  });
   openDialog(
     "导入实验资料",
     `<div class="alert">${icon("info")}工作空间：${scientificHTML(state.session.workspace?.name || state.session.project)} · 目标实验：${scientificHTML(state.meta?.title || expId)}。上传先进入暂存，确认导入后才归入实验并登记哈希。</div><div class="form-divider">添加图片、视频或数据</div><div id="upload-drop" class="upload-drop">${icon("upload")}<h3>拖入文件，或从设备中选择</h3><p>图片、视频、CSV / Excel 与仪器原始文件，保留原格式。</p><div class="toolbar-group"><label class="button small" for="upload-files">选择文件</label><label class="button small" for="upload-folder">选择文件夹</label></div><input id="upload-files" type="file" multiple hidden><input id="upload-folder" type="file" multiple webkitdirectory hidden></div><div class="batch-toolbar"><input id="upload-batch-tags" type="text" placeholder="批量标签，例如 样品 A, 退火前" aria-label="批量文件标签"><button class="button small" type="button" data-action="upload-batch-tags">追加到勾选文件</button></div><div id="upload-list" class="upload-list"></div><div class="upload-options"><label for="upload-role">存放位置</label><select id="upload-role"><option value="auto">按类型：图片 / 视频 → 记录；数据 → 原始数据</option>${state.session.roles.map((r) => `<option value="${e(r.role)}">${e(r.label)}</option>`).join("")}</select><label class="checkbox-label"><input id="upload-deduplicate" type="checkbox" checked>相同内容去重并合并标签</label><button type="button" class="button small subtle" data-action="stop-upload">停止当前发送</button></div><p class="field-hint">手机使用系统文件选择器可选照片和视频。校园网隔离时请使用独立热点、USB 共享网络，或先从手机 / U 盘复制到电脑后在本机浏览器选择。</p><button class="button small subtle" type="button" data-action="discard-uploads">移除勾选的暂存文件</button>`,
@@ -135,16 +150,23 @@ async function openImport(showPhone = false) {
       const ready = selected.filter((item) => item.uploadedId);
       if (ready.length) {
         const labels = {};
+        const fileNames = {};
         ready.forEach((item) => {
           labels[item.uploadedId] = tags(item.tagsText);
+          const nextStem = String(item.renameStem || "").trim();
+          if (nextStem && nextStem !== item.origStem) {
+            fileNames[item.uploadedId] = nextStem + (item.ext || "");
+          }
         });
-        const result = await runAction("files.import", {
+        const payload = {
           exp_id: expId,
           upload_ids: ready.map((item) => item.uploadedId),
           role: $("upload-role").value,
           deduplicate: $("upload-deduplicate").checked,
           file_tags: labels,
-        });
+        };
+        if (Object.keys(fileNames).length) payload.file_names = fileNames;
+        const result = await runAction("files.import", payload);
         const completed = new Set([...result.imported, ...result.duplicates]);
         for (const item of ready) {
           if (completed.has(item.uploadedId)) {
@@ -186,6 +208,9 @@ async function openImport(showPhone = false) {
   state.dialog.cleanup = () => {
     transfer.active = false;
     clearTimeout(transfer.timer);
+    state.queue.forEach((item) => {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    });
   };
   $("upload-drop").insertAdjacentHTML(
     "beforebegin",
@@ -220,12 +245,19 @@ async function openImport(showPhone = false) {
       const key = [relative, file.size, file.lastModified].join("|");
       if (state.queue.some((item) => item.sourceKey === key && !item.done))
         continue;
+      const parts = splitFileName(relative);
+      const previewUrl =
+        kind(relative) === "图片" ? URL.createObjectURL(file) : "";
       state.queue.push({
         key: uuid(),
         sourceKey: key,
         file,
+        previewUrl,
         relative,
         name: file.name,
+        origStem: parts.stem,
+        renameStem: parts.stem,
+        ext: parts.ext,
         size: file.size,
         tagsText: $("upload-batch-tags").value,
         checked: true,
@@ -369,11 +401,15 @@ async function pollPhoneInbox(transfer) {
     let added = false;
     for (const item of uploads.items) {
       if (state.queue.some((entry) => entry.uploadedId === item.id)) continue;
+      const parts = splitFileName(item.relative);
       state.queue.push({
         key: uuid(),
         uploadedId: item.id,
         relative: item.relative,
         name: item.name,
+        origStem: parts.stem,
+        renameStem: parts.stem,
+        ext: parts.ext,
         size: item.size,
         tagsText: (item.tags || []).join(", "),
         checked: true,
@@ -412,15 +448,22 @@ function renderUploadList() {
   if (!$("upload-list")) return;
   $("upload-list").innerHTML =
     state.queue
-      .map(
-        (item, index) =>
-          `<div class="upload-row"><input type="checkbox" data-upload-check="${index}" ${item.checked ? "checked" : ""} ${item.done ? "disabled" : ""} aria-label="选择 ${e(item.relative)}"><div><strong>${e(item.relative)}</strong><small>${size(item.size)} · ${e(item.state)}</small></div><input type="text" data-upload-tags="${index}" value="${e(item.tagsText)}" placeholder="此文件的标签，逗号分隔" aria-label="${e(item.relative)} 的文件标签" ${item.done ? "disabled" : ""}></div>`,
-      )
+      .map((item, index) => {
+        const leading = item.previewUrl
+          ? `<img class="upload-thumb" src="${e(item.previewUrl)}" alt="">`
+          : `<span class="type-icon">${kindIcon(item.relative)}</span>`;
+        return `<div class="upload-row"><input type="checkbox" data-upload-check="${index}" ${item.checked ? "checked" : ""} ${item.done ? "disabled" : ""} aria-label="选择 ${e(item.relative)}">${leading}<div class="upload-main"><div class="upload-rename-wrap"><input type="text" class="upload-rename-input" data-upload-name="${index}" value="${e(item.renameStem ?? item.origStem ?? "")}" placeholder="新文件名（留空保持原名）" title="导入时重命名（原文件：${e(item.relative)}）" aria-label="重命名 ${e(item.relative)}" ${item.done ? "disabled" : ""}>${item.ext ? `<span class="upload-rename-ext">${e(item.ext)}</span>` : ""}</div><small class="upload-meta" title="${e(item.relative)}">${e(item.relative)} · ${size(item.size)} · ${e(item.state)}</small></div><input type="text" class="upload-tags-input" data-upload-tags="${index}" value="${e(item.tagsText)}" placeholder="此文件的标签，逗号分隔" aria-label="${e(item.relative)} 的文件标签" ${item.done ? "disabled" : ""}></div>`;
+      })
       .join("") ||
     '<div class="task-empty">尚未添加文件。刷新页面后，已上传的暂存文件仍可恢复。</div>';
   document.querySelectorAll("[data-upload-check]").forEach((input) =>
     input.addEventListener("change", () => {
       state.queue[Number(input.dataset.uploadCheck)].checked = input.checked;
+    }),
+  );
+  document.querySelectorAll("[data-upload-name]").forEach((input) =>
+    input.addEventListener("input", () => {
+      state.queue[Number(input.dataset.uploadName)].renameStem = input.value;
     }),
   );
   document.querySelectorAll("[data-upload-tags]").forEach((input) =>

@@ -9,7 +9,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from contextlib import ExitStack, contextmanager
 from filelock import FileLock, Timeout
@@ -18,7 +18,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from . import backup, config, experiment as ex, report, steps, references, journal, templates, nas, nas_sync, web_backups, groups as grouping, conditions as proc_conditions
 from .workspaces import WorkspaceRegistry
 from .file_tags import normalize_tags
-from .importer import ImportItem, file_kind, import_items, set_file_tags
+from .importer import ImportItem, file_kind, import_items, portable_name, set_file_tags
 from .rich_text import search_text
 from .measurements import GROUPS_SCHEMA, normalize as normalize_measurements
 from .conditions import CONDITIONS_SCHEMA, CONDITION_STATUSES, KV_MAP as COND_KV_MAP, ASSET as COND_ASSET
@@ -106,7 +106,8 @@ SCHEMAS = {
     "files.tags": obj({**EXPERIMENT, **REVISION, "paths": PATHS, "tags": LABELS, "merge": {"type": "boolean"}}, ["exp_id", "paths", "tags"]),
     "files.import": obj({**EXPERIMENT, "upload_ids": {**UPLOADS, "minItems": 1}, "role": {"enum": ["auto", "raw", "processed", "figure", "note", "other"]},
                          "deduplicate": {"type": "boolean"}, "tags": LABELS,
-                         "file_tags": {"type": "object", "maxProperties": 100, "propertyNames": {"pattern": "^[a-f0-9]{32}$"}, "additionalProperties": LABELS}}, ["exp_id", "upload_ids"]),
+                         "file_tags": {"type": "object", "maxProperties": 100, "propertyNames": {"pattern": "^[a-f0-9]{32}$"}, "additionalProperties": LABELS},
+                         "file_names": {"type": "object", "maxProperties": 100, "propertyNames": {"pattern": "^[a-f0-9]{32}$"}, "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 255}}}, ["exp_id", "upload_ids"]),
     "files.remove": obj({**EXPERIMENT, **REVISION, "paths": PATHS, "confirmation": {"const": "DELETE"}}, ["exp_id", "paths", "confirmation"]),
     "experiments.scan": obj(EXPERIMENT, ["exp_id"]),
     "experiments.verify": obj(EXPERIMENT, ["exp_id"]),
@@ -151,6 +152,23 @@ VALIDATORS = {name: Draft202012Validator(schema, format_checker=FormatChecker())
 def inside(path, parent):
     path, parent = Path(path).resolve(), Path(parent).resolve()
     return path == parent or parent in path.parents
+
+
+def _resolve_import_relative(original_relative: str, custom_name: str | None) -> str:
+    """在保留原有子目录和扩展名的前提下应用安全的导入重命名。"""
+    if not custom_name or not custom_name.strip():
+        return original_relative
+    raw = custom_name.strip()
+    if "/" in raw or "\\" in raw or ".." in raw:
+        raise WebError("新文件名不能包含路径分隔符或 ..")
+    orig_path = PurePosixPath(original_relative.replace("\\", "/"))
+    orig_ext = orig_path.suffix
+    cleaned = portable_name(raw)
+    if orig_ext and not cleaned.lower().endswith(orig_ext.lower()):
+        cleaned = portable_name(raw + orig_ext)
+    if orig_path.parent != PurePosixPath("."):
+        return (orig_path.parent / cleaned).as_posix()
+    return cleaned
 
 
 class WebService:
@@ -654,8 +672,11 @@ class WebService:
                     grouping.normalize_names([arguments["new_name"]])
         except ValueError as exc:
             raise WebError(str(exc)) from None
-        if operation == "files.import" and set(arguments.get("file_tags", {})) - set(arguments["upload_ids"]):
-            raise WebError("文件标签只能用于本次导入清单中的文件")
+        if operation == "files.import":
+            if set(arguments.get("file_tags", {})) - set(arguments["upload_ids"]):
+                raise WebError("文件标签只能用于本次导入清单中的文件")
+            if set(arguments.get("file_names", {})) - set(arguments["upload_ids"]):
+                raise WebError("文件重命名只能用于本次导入清单中的文件")
 
     def upload_manifest(self, upload_id, exp_id):
         if not re.fullmatch(r"[a-f0-9]{32}", upload_id):
@@ -946,9 +967,11 @@ class WebService:
                     )
             elif op == "files.import":
                 items = []
+                file_names = arguments.get("file_names", {})
                 for upload_id in arguments["upload_ids"]:
                     value, source = self.upload_manifest(upload_id, arguments["exp_id"])
-                    items.append(ImportItem(source, value["relative"], source.stat().st_size, file_kind(source),
+                    relative = _resolve_import_relative(value["relative"], file_names.get(upload_id))
+                    items.append(ImportItem(source, relative, source.stat().st_size, file_kind(source),
                                             tags=normalize_tags(arguments.get("file_tags", {}).get(upload_id, value.get("tags", [])) + arguments.get("tags", [])), key=upload_id, origin="网页上传"))
                 result = import_items(self.root, arguments["exp_id"], items, role=arguments.get("role", "auto"),
                                       deduplicate=arguments.get("deduplicate", True), cancel=cancel, progress=progress)
