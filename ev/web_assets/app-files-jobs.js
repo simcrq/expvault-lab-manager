@@ -5,8 +5,39 @@ function updateSelection() {
     $("selected-count").textContent = state.selected.size
       ? `已选择 ${state.selected.size} 个文件`
       : `本页 ${state.files.length} 个文件`;
-  $("file-tag-button").disabled = nasReadOnly() || !state.selected.size;
-  $("file-delete-button").disabled = nasReadOnly() || !state.selected.size;
+  if ($("file-download-button"))
+    $("file-download-button").disabled = !state.selected.size;
+  if ($("file-tag-button"))
+    $("file-tag-button").disabled = nasReadOnly() || !state.selected.size;
+  if ($("file-delete-button"))
+    $("file-delete-button").disabled = nasReadOnly() || !state.selected.size;
+}
+
+async function downloadSelectedFiles() {
+  const paths = [...state.selected];
+  if (!paths.length) return;
+  const btn = $("file-download-button");
+  if (btn) btn.disabled = true;
+  try {
+    toast(`正在打包 ${paths.length} 个文件…`);
+    const result = await runAction("files.export", {
+      exp_id: state.expId,
+      paths,
+    });
+    if (result?.cancelled) {
+      toast("已取消打包下载");
+      return;
+    }
+    const link = document.createElement("a");
+    link.href = result.url;
+    link.download = result.name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    toast(`已开始下载 ${result.name}（${result.count} 个文件，${size(result.bytes)}）`);
+  } finally {
+    updateSelection();
+  }
 }
 
 
@@ -546,7 +577,7 @@ function renderTasks() {
     jobs
       .map(
         (job) =>
-          `<article class="task-row"><strong>${e(operationNames[job.operation] || job.operation)}</strong><p>${e(job.message)}</p>${pendingStatuses.has(job.status) ? `<progress max="100" value="${job.progress || 0}"></progress>` : ""}<footer><span>${e({ queued: "等待中", running: "进行中", succeeded: "已完成", failed: "未完成", partial: "部分完成", cancelled: "已取消", interrupted: "需要核对", unconfirmed: "连接中断" }[job.status] || job.status)}</span>${pendingStatuses.has(job.status) && job.can_cancel ? `<button class="text-button" data-action="cancel-job" data-id="${e(job.id)}">${job.operation === "backup.restore" ? "取消恢复" : "取消导入"}</button>` : ""}${job.status === "succeeded" && ["experiments.verify", "backup.create", "backup.restore", "reports.export", "experiments.duplicate", "experiments.batch"].includes(job.operation) ? `<button class="text-button" data-action="job-result" data-id="${e(job.id)}">查看结果</button>` : ""}</footer></article>`,
+          `<article class="task-row"><strong>${e(operationNames[job.operation] || job.operation)}</strong><p>${e(job.message)}</p>${pendingStatuses.has(job.status) ? `<progress max="100" value="${job.progress || 0}"></progress>` : ""}<footer><span>${e({ queued: "等待中", running: "进行中", succeeded: "已完成", failed: "未完成", partial: "部分完成", cancelled: "已取消", interrupted: "需要核对", unconfirmed: "连接中断" }[job.status] || job.status)}</span>${pendingStatuses.has(job.status) && job.can_cancel ? `<button class="text-button" data-action="cancel-job" data-id="${e(job.id)}">${job.operation === "backup.restore" ? "取消恢复" : job.operation === "files.export" ? "取消打包" : "取消导入"}</button>` : ""}${job.status === "succeeded" && ["experiments.verify", "backup.create", "backup.restore", "reports.export", "files.export", "experiments.duplicate", "experiments.batch"].includes(job.operation) ? `<button class="text-button" data-action="job-result" data-id="${e(job.id)}">查看结果</button>` : ""}</footer></article>`,
       )
       .join("") || '<div class="task-empty">还没有后台任务</div>';
 }
@@ -589,7 +620,7 @@ function watchJob(job) {
 async function runAction(operation, args) {
   if (
     nasReadOnly() &&
-    !["reports.export", "conditions.export", "experiments.verify", "backup.restore"].includes(operation)
+    !["reports.export", "conditions.export", "files.export", "experiments.verify", "backup.restore"].includes(operation)
   )
     throw new Error("NAS 当前为只读连接，请在编辑主机修改");
   const requestId = uuid();
@@ -683,6 +714,12 @@ function showJobResult(job) {
     openDialog(
       "实验台账已生成",
       `<p class="prose">${e(result.name)}</p><div class="heading-actions"><a class="button primary" href="${e(result.url)}" download>${icon("download")}下载文件</a></div>`,
+      null,
+    );
+  } else if (job.operation === "files.export") {
+    openDialog(
+      "文件打包已完成",
+      `<p class="prose">${e(result.name)} · 共 ${result.count || 0} 个文件 · ${size(result.bytes || 0)}</p><div class="heading-actions"><a class="button primary" href="${e(result.url)}" download>${icon("download")}下载压缩包</a></div>`,
       null,
     );
   } else if (job.operation === "backup.create") {

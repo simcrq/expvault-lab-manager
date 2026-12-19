@@ -7,6 +7,7 @@ import re
 import shutil
 import threading
 import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -104,6 +105,7 @@ SCHEMAS = {
     "steps.add": obj(STEP, ["exp_id"]),
     "steps.update": obj({**STEP, "number": {"type": "integer", "minimum": 1}, "clear_images": {"type": "boolean"}}, ["exp_id", "number"]),
     "files.tags": obj({**EXPERIMENT, **REVISION, "paths": PATHS, "tags": LABELS, "merge": {"type": "boolean"}}, ["exp_id", "paths", "tags"]),
+    "files.export": obj({**EXPERIMENT, "paths": PATHS}, ["exp_id", "paths"]),
     "files.import": obj({**EXPERIMENT, "upload_ids": {**UPLOADS, "minItems": 1}, "role": {"enum": ["auto", "raw", "processed", "figure", "note", "other"]},
                          "deduplicate": {"type": "boolean"}, "tags": LABELS,
                          "file_tags": {"type": "object", "maxProperties": 100, "propertyNames": {"pattern": "^[a-f0-9]{32}$"}, "additionalProperties": LABELS},
@@ -718,7 +720,7 @@ class WebService:
             nas.publish_checksums(ctx)
 
     def submit(self, request_id, operation, arguments):
-        if operation not in ("reports.export", "conditions.export", "experiments.verify", "backup.restore"):
+        if operation not in ("reports.export", "conditions.export", "files.export", "experiments.verify", "backup.restore"):
             self.require_write()
         transaction = getattr(self, "sync_root", self.root)/".expvault/sync/transaction.json"
         pending = read_json(transaction, None)
@@ -739,7 +741,7 @@ class WebService:
                 return self.job(request_id)
             job = {"id": request_id, "operation": operation, "digest": digest, "status": "queued", "progress": 0,
                    "message": "等待执行", "created_at": now_iso(),
-                   "can_cancel": operation in ("files.import", "backup.restore", "backup.restore_inplace", "nas.sync"),
+                   "can_cancel": operation in ("files.import", "files.export", "backup.restore", "backup.restore_inplace", "nas.sync"),
                    "exp_id": arguments.get("exp_id", "")}
             write_json(path, job)
             cancel = threading.Event()
@@ -781,7 +783,7 @@ class WebService:
                 job.update(progress=min(99, int(done*100/max(total, 1))), message=message)
                 write_json(path, job)
         try:
-            if job["operation"] not in ("reports.export", "conditions.export", "experiments.verify", "backup.restore"):
+            if job["operation"] not in ("reports.export", "conditions.export", "files.export", "experiments.verify", "backup.restore"):
                 self.require_write()
             job.update(status="running", message="正在执行", started_at=now_iso())
             write_json(path, job)
@@ -984,6 +986,12 @@ class WebService:
                 set_file_tags(self.root, arguments["exp_id"], arguments["paths"], arguments["tags"], merge=arguments.get("merge", False),
                               expected_revision=arguments.get("expected_revision"), source="web")
                 job.update(status="succeeded", result={"updated": len(arguments["paths"])}, message="文件标签已保存")
+            elif op == "files.export":
+                result = self._package_files_zip(arguments["exp_id"], arguments["paths"], progress=progress, cancel=cancel)
+                if result.get("cancelled"):
+                    job.update(status="cancelled", message="已取消打包下载", result={"cancelled": True})
+                else:
+                    job.update(status="succeeded", result=result, message=f'已打包 {result["count"]} 个文件（{result["name"]}）')
             else:
                 with self.context() as ctx, FileLock(str(ctx.meta_dir / "harness.lock"), timeout=0):
                     result = self.execute(ctx, op, arguments, progress=progress) if op in ("experiments.batch","experiments.groups","experiments.bulk_archive","groups.rename","groups.dissolve") else self.execute(ctx, op, arguments)
@@ -995,7 +1003,7 @@ class WebService:
                 else:
                     message = "操作已完成"
                 job.update(status="succeeded", result=result, message=message)
-            if op not in ("backup.restore", "backup.restore_inplace", "nas.sync", "experiments.transfer") and self.nas_mode == "writer" and job.get("status") in ("succeeded", "partial", "cancelled"):
+            if op not in ("backup.restore", "backup.restore_inplace", "nas.sync", "experiments.transfer", "files.export") and self.nas_mode == "writer" and job.get("status") in ("succeeded", "partial", "cancelled"):
                 from . import nas
                 with self.context() as ctx:
                     nas.publish_checksums(ctx)
@@ -1311,12 +1319,70 @@ class WebService:
         self.refresh(ctx, rec)
         return self.experiment(ctx, rec["id"])
 
+    def _package_files_zip(self, exp_id, paths, *, progress=None, cancel=None):
+        stored_exts = {
+            ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif",
+            ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm",
+            ".zip", ".gz", ".bz2", ".xz", ".7z", ".rar",
+            ".xlsx", ".docx", ".pptx", ".pdf",
+        }
+        with self.context() as ctx:
+            rec = self.record(ctx, exp_id)
+            folder = ex.exp_dir(ctx, rec).resolve()
+            targets = []
+            seen = set()
+            for rel in paths:
+                resolved = self.file_path(ctx, rec, rel)
+                arcname = resolved.relative_to(folder).as_posix()
+                if arcname not in seen:
+                    seen.add(arcname)
+                    targets.append((resolved, arcname))
+            if not targets:
+                raise WebError("未找到可打包的有效文件")
+            safe_exp = portable_name(rec["id"])
+        # 清理较旧的临时打包文件，最多保留最近 10 份。
+        old_zips = sorted(self.exports.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in old_zips[10:]:
+            stale.unlink(missing_ok=True)
+        export_id = uuid.uuid4().hex
+        zip_name = f"{safe_exp}-files-{datetime.now():%Y%m%d-%H%M%S}-{export_id[:6]}.zip"
+        dest = self.exports / zip_name
+        tmp = self.exports / f".{zip_name}.part"
+        total = len(targets)
+        try:
+            with zipfile.ZipFile(tmp, "w", allowZip64=True) as zf:
+                for idx, (src, arcname) in enumerate(targets, 1):
+                    if cancel and cancel.is_set():
+                        return {"cancelled": True}
+                    if progress:
+                        progress(idx - 1, total, f"正在打包 {idx}/{total}：{src.name}")
+                    method = zipfile.ZIP_STORED if src.suffix.lower() in stored_exts else zipfile.ZIP_DEFLATED
+                    zf.write(src, arcname=arcname, compress_type=method)
+            if cancel and cancel.is_set():
+                return {"cancelled": True}
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+        write_json(self.exports / f"{export_id}.json", {"scope": "exports", "path": zip_name, "name": zip_name})
+        return {
+            "id": export_id,
+            "name": zip_name,
+            "count": total,
+            "bytes": dest.stat().st_size,
+            "url": f"/api/report?id={export_id}",
+        }
+
     def export_path(self, export_id):
         if not re.fullmatch(r"[a-f0-9]{32}", export_id):
             raise WebError("导出编号无效")
         info = read_json(self.exports / f"{export_id}.json", None)
         if not info:
             raise WebError("导出文件不存在", status=404)
+        if info.get("scope") == "exports":
+            path = self.exports / info["path"]
+            if not inside(path, self.exports) or not path.is_file():
+                raise WebError("导出文件丢失或路径无效", status=404)
+            return path
         with self.context() as ctx:
             path = ctx.report_dir / info["path"]
             if not inside(path, ctx.report_dir) or not path.is_file():

@@ -206,6 +206,7 @@ const operationNames = {
   "backup.restore_inplace": "从备份恢复到当前库",
   "nas.sync": "同步到 NAS",
   "reports.export": "导出台账",
+  "files.export": "打包下载文件",
   "uploads.discard": "清理暂存",
   "conditions.save": "保存工艺条件",
   "conditions.batch": "批量生成工艺条件",

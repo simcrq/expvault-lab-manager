@@ -378,7 +378,8 @@ document.addEventListener("click", async (event) => {
           item.path === control.dataset.path,
       );
       await previewFile(control.dataset.path, control.dataset.exp, reference);
-    } else if (action === "edit-file-tags") await editFileTags();
+    } else if (action === "download-files") await downloadSelectedFiles();
+    else if (action === "edit-file-tags") await editFileTags();
     else if (action === "delete-files") await deleteFiles();
     else if (action === "preview-file") await previewFile(control.dataset.path);
     else if (action === "import") await openImport();
